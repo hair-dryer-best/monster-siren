@@ -12,20 +12,22 @@ once_cell = "1.21.3"
 reqwest = { version = "0.12.23", features = ["json", "stream"] }
 serde = { version = "1.0.225", features = ["derive"] }
 serde_json = "1.0.145"
-thiserror = "2.0.17"
+#thiserror = "2.0.17"
 tokio = { version = "1.47.1", features = ["rt", "macros", "rt-multi-thread"] }
 base64 = "0.22.1"
 hex = "0.4.3"
+futures = "0.3.34"
+tempfile = "3.27.0"
 
-[profile.dev]
-opt-level = 0           # 无优化
-debug = true            # 生成调试信息（gdb/lldb 可用）
-overflow-checks = true  # 开启整数溢出检查（开发阶段安全）
+#[profile.dev]
+#opt-level = 0           # 无优化
+#debug = true            # 生成调试信息（gdb/lldb 可用）
+#overflow-checks = true  # 开启整数溢出检查（开发阶段安全）
 
-[profile.release]
-opt-level = 2           # 或 3/"s"/"z"，根据需求选
-debug = false           # 关闭调试信息（减小体积）
-lto = true              # 开启链接时优化（LTO），提升跨模块性能
-codegen-units = 1       # 代码生成单元设为1（最大化优化，编译变慢）
-panic = "abort"         # panic 时直接终止（而非展开栈），减小体积
-overflow-checks = false # 关闭整数溢出检查（提升性能，生产需自己保证安全）
+#[profile.release]
+#opt-level = 2           # 或 3/"s"/"z"，根据需求选
+#debug = false           # 关闭调试信息（减小体积）
+#lto = true              # 开启链接时优化（LTO），提升跨模块性能
+#codegen-units = 1       # 代码生成单元设为1（最大化优化，编译变慢）
+#panic = "abort"         # panic 时直接终止（而非展开栈），减小体积
+#overflow-checks = false # 关闭整数溢出检查（提升性能，生产需自己保证安全）

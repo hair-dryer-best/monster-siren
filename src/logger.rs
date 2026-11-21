@@ -26,6 +26,7 @@ impl log::Log for Logger {
 }
 
 pub fn init(level: Level) -> Result<(), SetLoggerError> {
-    log::set_boxed_logger(Box::new(Logger { level }))
-        .map(|()| log::set_max_level(level.to_level_filter()))
+    log::set_boxed_logger(Box::new(Logger { level }))?;
+    log::set_max_level(level.to_level_filter());
+    Ok(())
 }

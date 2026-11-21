@@ -1,12 +1,15 @@
-use crate::api::Api;
-use crate::data_structure::Cid;
-use crate::data_structure::local::{AlbumInfo, DataJson, SongInfo};
-use crate::path_container::PathContainer;
-use crate::request::CLIENT;
-use anyhow::{anyhow, bail};
+//! 目前这个文件的定位属于顶层应用，没有对外面预留任何接口
+
+use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose;
 use reqwest::header::{HeaderMap, HeaderValue};
+use rust_crawler::api::Api;
+use rust_crawler::data_structure::Cid;
+use rust_crawler::data_structure::local::{AlbumInfo, DataJson, SongInfo};
+use rust_crawler::{atomic_write, logger};
+use rust_crawler::path_container::PathContainer;
+use rust_crawler::request::CLIENT;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::fs;
@@ -74,7 +77,7 @@ async fn try_download(
     file_path: &Path,
     md5: &mut Option<&mut String>,
     attempt: usize, // 重试次数（1为首次）
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let response = CLIENT.get(url).send().await?.error_for_status()?;
 
     // 先提取响应头（消耗response前必须提取，否则会被消耗）
@@ -103,7 +106,7 @@ async fn try_download(
     }
 
     // 写入文件（所有校验通过/非歌曲文件走到这一步）
-    fs::write(file_path, received_data).await?;
+    atomic_write(file_path, received_data).await?;
     log::info!("文件保存成功");
 
     Ok(())
@@ -138,8 +141,8 @@ async fn download_file(url: &str, file_path: &Path, md5: &mut Option<&mut String
 
     // 最多重试3次，间隔1秒
     for i in 1..=3 {
-        tokio::time::sleep(Duration::from_secs(1)).await;
         if i > 1 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
             log::info!("第 {i} 次重试下载");
         }
 
@@ -367,7 +370,7 @@ async fn download_album(cid: &Cid, path: &PathContainer, data_json: &mut DataJso
 /// # 返回值
 /// - Ok(())：整体流程执行完成（单个文件失败不影响整体）；
 /// - Err(...)：初始化失败（路径/数据读取错误）。
-pub async fn download(root: &str) -> anyhow::Result<()> {
+pub async fn download(root: &str) -> Result<()> {
     log::info!("根目录: {root}");
 
     // 初始化路径容器（创建必要目录）
@@ -377,18 +380,18 @@ pub async fn download(root: &str) -> anyhow::Result<()> {
     let mut data = DataJson::try_from(&path)?;
 
     // 获取所有歌曲的cid
-    let song_cids = &Api::all_song()
+    let song_cids = Api::all_song()
         .await
-        .map_err(|e| anyhow!("获取歌曲cid列表失败：{e}"))?
+        .context("获取歌曲cid列表失败")?
         .list
         .into_iter()
         .map(|song| song.cid)
         .collect::<Vec<_>>();
 
     // 获取所有专辑的cid
-    let album_cids = &Api::all_album()
+    let album_cids = Api::all_album()
         .await
-        .map_err(|e| anyhow!("获取专辑cid列表失败：{e}"))?
+        .context("获取专辑cid列表失败")?
         .into_iter()
         .map(|album| album.cid)
         .collect::<Vec<_>>();
@@ -410,4 +413,20 @@ pub async fn download(root: &str) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[tokio::main]
+async fn main() -> () {
+    if let Err(e) = logger::init(log::Level::Debug) {
+        eprintln!("日志初始化失败: {}", e);
+        return;
+    }
+
+    // let root = r"D:\多媒体文件\音乐\test";
+    // let root = r"D:\多媒体文件\音乐\";
+    let root = r"C:\";
+    if let Err(e) = download(root).await {
+        log::error!("发生错误：{e}");
+        return;
+    }
 }
