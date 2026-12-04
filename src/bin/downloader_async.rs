@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::{StreamExt, stream};
+use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, HeaderMap, RANGE};
 use reqwest::{Response, StatusCode};
 use rust_crawler::api::Api;
@@ -60,7 +61,7 @@ async fn load_partial_meta(meta_path: &Path) -> Option<PartialDownloadMeta> {
         Ok(content) => content,
         Err(err) => {
             if err.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("读取续传元数据 {} 失败: {err:#}", meta_path.display());
+                log::warn!("读取续传元数据 {meta_path:?} 失败: {err:#}");
             }
             return None;
         }
@@ -70,13 +71,13 @@ async fn load_partial_meta(meta_path: &Path) -> Option<PartialDownloadMeta> {
     let meta: PartialDownloadMeta = match serde_json::from_str(&content) {
         Ok(meta) => meta,
         Err(err) => {
-            log::warn!("解析续传元数据 {} 失败: {err:#}", meta_path.display());
+            log::warn!("解析续传元数据 {meta_path:?} 失败: {err:#}");
             return None;
         }
     };
 
     if !is_valid_md5_hex(&meta.expected_md5) {
-        log::warn!("续传元数据中的 MD5 格式错误: {}", meta_path.display());
+        log::warn!("续传元数据中的 MD5 格式错误: {meta_path:?}");
         return None;
     }
 
@@ -88,7 +89,7 @@ async fn save_partial_meta(meta_path: &Path, meta: &PartialDownloadMeta) -> Resu
     let content = serde_json::to_vec_pretty(meta).context("序列化续传元数据失败")?;
     atomic_write(meta_path, content)
         .await
-        .with_context(|| format!("保存续传元数据 {} 失败", meta_path.display()))
+        .with_context(|| format!("保存续传元数据 {meta_path:?} 失败"))
 }
 
 /// 解析 Content-MD5，并转换为小写十六进制字符串。
@@ -192,7 +193,7 @@ fn parse_partial_response_meta(response: &Response) -> Result<(PartialDownloadMe
 async fn hash_partial_file(part_path: &Path) -> Result<(md5::Context, u64)> {
     let mut file = fs::File::open(part_path)
         .await
-        .with_context(|| format!("打开临时文件 {} 失败", part_path.display()))?;
+        .with_context(|| format!("打开临时文件 {part_path:?} 失败"))?;
     let mut hasher = md5::Context::new();
     let mut buffer = vec![0u8; 512 * 1024];
     let mut total = 0u64;
@@ -201,7 +202,7 @@ async fn hash_partial_file(part_path: &Path) -> Result<(md5::Context, u64)> {
         let bytes_read = file
             .read(&mut buffer)
             .await
-            .with_context(|| format!("读取临时文件 {} 失败", part_path.display()))?;
+            .with_context(|| format!("读取临时文件 {part_path:?} 失败"))?;
         if bytes_read == 0 {
             break;
         }
@@ -232,7 +233,7 @@ async fn stream_response_to_part(
     let mut file = options
         .open(part_path)
         .await
-        .with_context(|| format!("打开临时文件 {} 失败", part_path.display()))?;
+        .with_context(|| format!("打开临时文件 {part_path:?} 失败"))?;
     let mut received = 0u64;
 
     // 产生错误后先暂存，等文件都flush后再return
@@ -245,8 +246,7 @@ async fn stream_response_to_part(
 
         if let Err(error) = file.write_all(&chunk).await {
             break Some(
-                anyhow::Error::new(error)
-                    .context(format!("写入临时文件 {} 失败", part_path.display())),
+                anyhow::Error::new(error).context(format!("写入临时文件 {part_path:?} 失败")),
             );
         }
 
@@ -262,8 +262,8 @@ async fn stream_response_to_part(
         return Err(error);
     }
 
-    flush_result.context("刷新临时文件失败")?;
-    sync_result.context("同步临时文件失败")?;
+    flush_result.with_context(|| format!("刷新临时文件 {part_path:?} 失败"))?;
+    sync_result.with_context(|| format!("同步临时文件 {part_path:?} 失败"))?;
 
     Ok(received)
 }
@@ -272,7 +272,7 @@ async fn remove_file_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("删除文件 {} 失败", path.display())),
+        Err(error) => Err(error).with_context(|| format!("删除文件 {path:?} 失败")),
     }
 }
 
@@ -288,7 +288,7 @@ async fn finalize_partial_file(part_path: &Path, file_path: &Path, meta_path: &P
     // 同一目录内先直接 rename：在支持覆盖的系统上保持原子替换。
     fs::rename(part_path, file_path)
         .await
-        .with_context(|| format!("替换失败{}", file_path.display()))?;
+        .with_context(|| format!("替换失败{file_path:?}"))?;
 
     if let Err(error) = remove_file_if_exists(meta_path).await {
         // 正式文件已经就位，元数据清理失败不应导致重复下载。
@@ -305,13 +305,19 @@ async fn send_download_request(url: &str, range_start: Option<u64>) -> Result<Re
     request.send().await.context("发送文件下载请求失败")
 }
 
+/// 检查本地临时文件的下载状态。
+///
+/// 无有效续传数据时返回 Fresh；
+/// 已完整下载且校验通过时返回 Completed；
+/// 尚未下载完整时返回 Resume；
+/// 临时文件读取失败时返回 Err。
 async fn prepare_local_download(part_path: &Path, meta_path: &Path) -> Result<LocalDownloadState> {
     // 先判.part是否存在
     match fs::try_exists(part_path).await {
         Ok(true) => (),
         Ok(false) => return Ok(LocalDownloadState::Fresh),
         Err(err) => {
-            log::warn!("读取续传文件状态失败{}: {err:#}", part_path.display());
+            log::warn!("读取续传文件状态失败{part_path:?}: {err:#}");
             return Ok(LocalDownloadState::Fresh);
         }
     };
@@ -463,25 +469,21 @@ async fn download_file(url: &str, file_path: &Path) -> Result<String> {
         match try_download(url, file_path).await {
             Ok(md5) => return Ok(md5),
             Err(error) => {
-                log::warn!(
-                    "下载 {} 第 {attempt}/3 次尝试失败: {error:#}",
-                    file_path.display()
-                );
+                log::warn!("下载 {file_path:?} 第 {attempt}/3 次尝试失败: {error:#}");
                 last_error = Some(error);
             }
         }
     }
 
-    let error = match last_error {
-        Some(error) => error,
-        None => bail!("下载任务没有执行"),
+    let Some(error) = last_error else {
+        unreachable!();
     };
-    Err(error).with_context(|| format!("下载文件 {} 连续三次失败", file_path.display()))
+    Err(error).with_context(|| format!("下载文件 {file_path:?} 连续三次失败"))
 }
 
 /// 从URL提取文件后缀（取最后3个字符）
 ///
-/// 示例："https://xxx/123.mp3" → "mp3"，空URL/长度<3返回空字符串。
+/// 示例："https://xxx/123456.mp3" → "mp3"，空URL返回全部。
 ///
 /// # 参数
 /// - `url`: 待提取后缀的URL。
@@ -710,8 +712,8 @@ async fn download_album(
 /// - `root`: 根目录路径（所有文件的保存根目录）。
 ///
 /// # 返回值
-/// - Ok(())：所有任务成功完成；
-/// - Err(...)：初始化失败，或所有任务执行完后仍存在失败任务。
+/// - Ok(())：所有任务处理完毕，允许存在失败任务；
+/// - Err(...)：批量下载流程本身无法正常执行。
 pub async fn download(root: &str) -> Result<()> {
     log::info!("根目录: {root}");
 
@@ -740,6 +742,26 @@ pub async fn download(root: &str) -> Result<()> {
         .map(|album| album.cid)
         .collect::<Vec<_>>();
 
+    #[cfg(debug_assertions)]
+    let song_cids = song_cids.into_iter().take(10).collect::<Vec<_>>();
+    #[cfg(debug_assertions)]
+    let album_cids = album_cids.into_iter().take(10).collect::<Vec<_>>();
+
+    let style = ProgressStyle::with_template(
+        "{prefix} [{bar:30.cyan/blue}] {percent:>3}% {pos:>5}/{len:5} {msg}",
+    )?
+    .progress_chars("=>-");
+
+    let song_progress = logger::PROGRESS.add(ProgressBar::new(song_cids.len() as u64));
+    song_progress.set_style(style.clone());
+    song_progress.set_prefix("歌曲");
+    song_progress.set_message("失败: 0");
+
+    let album_progress = logger::PROGRESS.add(ProgressBar::new(album_cids.len() as u64));
+    album_progress.set_style(style);
+    album_progress.set_prefix("专辑");
+    album_progress.set_message("失败: 0");
+
     // buffer_unordered 保持原有并发数；单个任务失败不取消其他任务。
     // 每个任务完成后返回 0（成功）或 1（失败），最后分别统计失败数量。
     let (failed_songs, failed_albums) = tokio::join!(
@@ -758,7 +780,14 @@ pub async fn download(root: &str) -> Result<()> {
                 }
             })
             .buffer_unordered(3)
-            .fold(0usize, |count, failed| async move { count + failed }),
+            .fold(0usize, |count, failed| {
+                let count = count + failed;
+                if failed != 0 {
+                    song_progress.set_message(format!("失败: {count}"));
+                }
+                song_progress.inc(1);
+                async move { count }
+            }),
         stream::iter(&album_cids)
             .map(|cid| {
                 let path = &path;
@@ -774,15 +803,25 @@ pub async fn download(root: &str) -> Result<()> {
                 }
             })
             .buffer_unordered(6)
-            .fold(0usize, |count, failed| async move { count + failed })
+            .fold(0usize, |count, failed| {
+                let count = count + failed;
+                if failed != 0 {
+                    album_progress.set_message(format!("失败: {count}"));
+                }
+                album_progress.inc(1);
+                async move { count }
+            })
     );
 
-    ensure!(
-        failed_songs == 0 && failed_albums == 0,
-        "批量下载已结束，但仍有失败任务：歌曲 {failed_songs}/{}，专辑 {failed_albums}/{}",
+    song_progress.finish();
+    album_progress.finish();
+
+    log::info!(
+        "任务处理完毕：歌曲 {} 项，失败 {failed_songs} 项；专辑 {} 项，失败 {failed_albums} 项",
         song_cids.len(),
         album_cids.len()
     );
+
     Ok(())
 }
 
@@ -793,14 +832,23 @@ async fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
 
-    // let root = r"D:\多媒体文件\音乐\test";
-    // let root = r"D:\多媒体文件\音乐\";
-    let root = r"C:\";
-    if let Err(e) = download(root).await {
-        log::error!("发生错误：{e:#}");
-        return std::process::ExitCode::FAILURE;
+    #[cfg(debug_assertions)]
+    log::info!("正在debug");
+
+    let root = if cfg!(debug_assertions) {
+        r"D:\多媒体文件\音乐\test"
+    } else {
+        r"C:\"
+        // r"D:\多媒体文件\音乐\"
+    };
+
+    match download(root).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            log::error!("发生错误：{e:#}");
+            std::process::ExitCode::FAILURE
+        }
     }
-    std::process::ExitCode::SUCCESS
 }
 
 #[test]
@@ -839,7 +887,7 @@ async fn test_error_context() {
         "try_exists 加 context",
         fs::try_exists(path)
             .await
-            .with_context(|| format!("检查续传元数据 {} 是否存在失败", path.display()))
+            .with_context(|| format!("检查续传元数据 {path:?} 是否存在失败"))
             .unwrap_err(),
     );
 
@@ -855,7 +903,7 @@ async fn test_error_context() {
         "read_to_string 加 context",
         fs::read_to_string(&path)
             .await
-            .with_context(|| format!("读取续传元数据 {} 失败", path.display()))
+            .with_context(|| format!("读取续传元数据 {path:?} 失败"))
             .unwrap_err(),
     );
 
@@ -873,7 +921,7 @@ async fn test_error_context() {
     print_error(
         "from_str 加 context",
         serde_json::from_str::<serde_json::Value>(content)
-            .with_context(|| format!("解析续传元数据 {} 失败", path.display()))
+            .with_context(|| format!("解析续传元数据 {path:?} 失败"))
             .unwrap_err(),
     );
 }

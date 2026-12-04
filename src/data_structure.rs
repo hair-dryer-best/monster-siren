@@ -60,12 +60,12 @@ pub mod local {
         pub name: String,
         pub artists: Vec<String>,
         pub album_cid: String,
-        #[serde(skip_serializing_if = "String::is_empty")]
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         pub mv_fmt: String,
-        #[serde(skip_serializing_if = "String::is_empty")]
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         pub lyric_fmt: String,
         pub source_fmt: String,
-        #[serde(skip_serializing_if = "String::is_empty")]
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         pub mv_cover_fmt: String,
     }
 

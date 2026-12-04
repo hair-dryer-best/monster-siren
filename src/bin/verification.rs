@@ -45,7 +45,7 @@ fn calc_md5_fast(file_path: &PathBuf, buffer: &mut [u8]) -> Result<String> {
         hasher.consume(&buffer[..bytes_read]);
     }
     let digest = hasher.finalize();
-    Ok(format!("{:x}", digest))
+    Ok(format!("{digest:x}"))
 }
 
 #[allow(dead_code)]
@@ -56,13 +56,14 @@ fn calc_md5(file_path: &PathBuf) -> Result<String> {
     let mut hasher = Context::new();
     io::copy(&mut reader, &mut hasher)?;
     let digest = hasher.finalize();
-    Ok(format!("{:x}", digest))
+    Ok(format!("{digest:x}"))
 }
 
 fn main() -> Result<()> {
     logger::init(log::Level::Debug)?;
 
     let root = "C:\\";
+    // let root = r"D:\多媒体文件\音乐\test";
     let path = PathContainer::from_root(root)?;
     let data = DataJson::try_from(&path)?;
 
@@ -83,7 +84,7 @@ fn main() -> Result<()> {
     if missing_song.is_empty() {
         log::info!("无缺失歌曲");
     } else {
-        log::info!("缺失歌曲：{:?}", missing_song);
+        log::info!("缺失歌曲：{missing_song:?}");
     }
     println!();
 
@@ -129,7 +130,7 @@ fn main() -> Result<()> {
     if failed_song.is_empty() {
         log::info!("所有歌曲校验通过");
     } else {
-        log::info!("校验失败歌曲：{:?}", failed_song);
+        log::info!("校验失败歌曲：{failed_song:?}");
     }
 
     Ok(())
