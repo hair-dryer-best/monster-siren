@@ -19,67 +19,68 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 /// 断点续传时保存的远程文件信息。
-///
-/// MD5 使用小写十六进制；total_size 是远程文件的完整字节数。
-/// MD5 上下文不写入磁盘，恢复时会重新读取 .part 文件并计算。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct PartialDownloadMeta {
-    expected_md5: String,
-    total_size: u64,
+    expected_md5: String, // MD5 是远程文件的MD5，使用小写十六进制
+    total_size: u64,      // total_size 是远程文件的完整字节数
+}
+
+enum LocalDownloadState {
+    Fresh,
+    Resume {
+        meta: PartialDownloadMeta,
+        hasher: md5::Context,
+        offset: u64,
+    },
+    Completed(String),
 }
 
 /// HTTP Content-Range 中描述的字节区间。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 struct ContentRange {
     start: u64,
     end: u64,
     total: u64,
 }
 
-/// 在原文件名后追加后缀，避免对非 UTF-8 路径进行字符串转换。
-fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut path = path.as_os_str().to_os_string();
-    path.push(suffix);
-    PathBuf::from(path)
-}
-
-/// 根据正式文件路径生成临时下载文件路径。
-fn partial_file_path(file_path: &Path) -> PathBuf {
-    append_path_suffix(file_path, ".part")
-}
-
-/// 根据正式文件路径生成临时元数据文件路径。
-fn partial_meta_path(file_path: &Path) -> PathBuf {
-    append_path_suffix(&partial_file_path(file_path), ".json")
-}
-
 fn is_valid_md5_hex(value: &str) -> bool {
-    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// 从磁盘读取续传元数据。
 ///
-/// 文件不存在时返回 None；内容损坏或 MD5 格式错误时返回错误，
-/// 调用者可以清理这组临时文件并重新开始下载。
-async fn load_partial_meta(meta_path: &Path) -> Result<Option<PartialDownloadMeta>> {
-    if !fs::try_exists(meta_path).await? {
-        return Ok(None);
+/// 元数据不存在或不可用时返回 None。
+/// 调用者不应使用无有效元数据的临时文件进行续传。
+async fn load_partial_meta(meta_path: &Path) -> Option<PartialDownloadMeta> {
+    // 读取meta_path
+    let content = match fs::read_to_string(meta_path).await {
+        Ok(content) => content,
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("读取续传元数据 {} 失败: {err:#}", meta_path.display());
+            }
+            return None;
+        }
+    };
+
+    // 解析为PartialDownloadMeta
+    let meta: PartialDownloadMeta = match serde_json::from_str(&content) {
+        Ok(meta) => meta,
+        Err(err) => {
+            log::warn!("解析续传元数据 {} 失败: {err:#}", meta_path.display());
+            return None;
+        }
+    };
+
+    if !is_valid_md5_hex(&meta.expected_md5) {
+        log::warn!("续传元数据中的 MD5 格式错误: {}", meta_path.display());
+        return None;
     }
 
-    let content = fs::read_to_string(meta_path)
-        .await
-        .with_context(|| format!("读取续传元数据 {} 失败", meta_path.display()))?;
-    let mut meta: PartialDownloadMeta = serde_json::from_str(&content)
-        .with_context(|| format!("解析续传元数据 {} 失败", meta_path.display()))?;
-
-    ensure!(
-        is_valid_md5_hex(&meta.expected_md5),
-        "续传元数据中的 MD5 格式错误: {}",
-        meta_path.display()
-    );
-    meta.expected_md5.make_ascii_lowercase();
-
-    Ok(Some(meta))
+    Some(meta)
 }
 
 /// 原子保存续传元数据，避免程序中断时留下半截 JSON。
@@ -101,6 +102,7 @@ fn parse_content_md5(headers: &HeaderMap) -> Result<String> {
         .decode(value)
         .context("Content-MD5 不是有效的 Base64")?;
 
+    // 只要检查长度是不是16字节即可，正确性无从检查，只能检查合法性
     ensure!(bytes.len() == 16, "Content-MD5 解码后不是 16 字节");
     Ok(hex::encode(bytes))
 }
@@ -143,6 +145,7 @@ fn check_identity_encoding(headers: &HeaderMap) -> Result<()> {
 }
 
 fn parse_full_response_meta(response: &Response) -> Result<PartialDownloadMeta> {
+    // 传进来的response不保证都是OK，所以要检查status
     ensure!(
         response.status() == StatusCode::OK,
         "完整下载请求预期返回 200，实际为 {}",
@@ -174,20 +177,6 @@ fn parse_partial_response_meta(response: &Response) -> Result<(PartialDownloadMe
     check_identity_encoding(response.headers())?;
 
     let range = parse_content_range(response.headers())?;
-    let segment_size = range.end - range.start + 1;
-
-    if let Some(content_length) = response.headers().get(CONTENT_LENGTH) {
-        let content_length = content_length
-            .to_str()
-            .context("Content-Length 不是有效字符串")?
-            .parse::<u64>()
-            .context("Content-Length 不是有效的字节数")?;
-        ensure!(
-            content_length == segment_size,
-            "Content-Length 与 Content-Range 描述的分段长度不一致"
-        );
-    }
-
     Ok((
         PartialDownloadMeta {
             expected_md5: parse_content_md5(response.headers())?,
@@ -205,7 +194,7 @@ async fn hash_partial_file(part_path: &Path) -> Result<(md5::Context, u64)> {
         .await
         .with_context(|| format!("打开临时文件 {} 失败", part_path.display()))?;
     let mut hasher = md5::Context::new();
-    let mut buffer = vec![0u8; 256 * 1024];
+    let mut buffer = vec![0u8; 512 * 1024];
     let mut total = 0u64;
 
     loop {
@@ -218,9 +207,7 @@ async fn hash_partial_file(part_path: &Path) -> Result<(md5::Context, u64)> {
         }
 
         hasher.consume(&buffer[..bytes_read]);
-        total = total
-            .checked_add(bytes_read as u64)
-            .context("临时文件长度溢出")?;
+        total += bytes_read as u64;
     }
 
     Ok((hasher, total))
@@ -230,71 +217,54 @@ async fn hash_partial_file(part_path: &Path) -> Result<(md5::Context, u64)> {
 ///
 /// 网络中断或写入失败时，尽可能 flush/sync 已写入的数据，供下次恢复。
 async fn stream_response_to_part(
-    response: Response,
+    mut response: Response,
     part_path: &Path,
     append: bool,
     hasher: &mut md5::Context,
 ) -> Result<u64> {
     let mut options = OpenOptions::new();
-    options.create(true).write(true);
     if append {
         options.append(true);
     } else {
-        options.truncate(true);
+        options.create(true).write(true).truncate(true);
     }
 
     let mut file = options
         .open(part_path)
         .await
         .with_context(|| format!("打开临时文件 {} 失败", part_path.display()))?;
-    let mut response = response;
     let mut received = 0u64;
-    let mut stream_error = None;
 
-    loop {
+    // 产生错误后先暂存，等文件都flush后再return
+    let stream_error = loop {
         let chunk = match response.chunk().await {
             Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(error) => {
-                stream_error = Some(anyhow::Error::new(error).context("接收 HTTP 下载数据失败"));
-                break;
-            }
+            Ok(None) => break None,
+            Err(error) => break Some(anyhow::Error::new(error).context("接收 HTTP 下载数据失败")),
         };
 
         if let Err(error) = file.write_all(&chunk).await {
-            stream_error = Some(
+            break Some(
                 anyhow::Error::new(error)
                     .context(format!("写入临时文件 {} 失败", part_path.display())),
             );
-            break;
         }
 
         hasher.consume(chunk.as_ref());
-        match received.checked_add(chunk.len() as u64) {
-            Some(total) => received = total,
-            None => {
-                stream_error = Some(anyhow::anyhow!("本次接收字节数溢出"));
-                break;
-            }
-        }
-    }
+        received += chunk.len() as u64;
+    };
 
     // 即使网络中断，也尽量让已经写入的字节落到文件系统。
     let flush_result = file.flush().await;
     let sync_result = file.sync_data().await;
 
     if let Some(error) = stream_error {
-        if let Err(flush_error) = flush_result {
-            log::warn!("flush 临时文件失败: {flush_error}");
-        }
-        if let Err(sync_error) = sync_result {
-            log::warn!("同步临时文件失败: {sync_error}");
-        }
-        return Err(error).context("下载中断；已尽可能保留当前已写入的数据");
+        return Err(error);
     }
 
     flush_result.context("刷新临时文件失败")?;
     sync_result.context("同步临时文件失败")?;
+
     Ok(received)
 }
 
@@ -316,27 +286,9 @@ async fn reset_partial_download(part_path: &Path, meta_path: &Path) -> Result<()
 /// 将已通过长度和 MD5 校验的 .part 文件提升为正式文件。
 async fn finalize_partial_file(part_path: &Path, file_path: &Path, meta_path: &Path) -> Result<()> {
     // 同一目录内先直接 rename：在支持覆盖的系统上保持原子替换。
-    // Windows 若因目标文件已存在而失败，再移除旧目标并重试；.part 在成功前始终保留。
-    if let Err(rename_error) = fs::rename(part_path, file_path).await {
-        if !fs::try_exists(part_path).await? || !fs::try_exists(file_path).await? {
-            return Err(rename_error).with_context(|| {
-                format!(
-                    "将临时文件 {} 移动到 {} 失败",
-                    part_path.display(),
-                    file_path.display()
-                )
-            });
-        }
-
-        remove_file_if_exists(file_path).await?;
-        fs::rename(part_path, file_path).await.with_context(|| {
-            format!(
-                "移除旧目标后，仍无法将临时文件 {} 移动到 {}",
-                part_path.display(),
-                file_path.display()
-            )
-        })?;
-    }
+    fs::rename(part_path, file_path)
+        .await
+        .with_context(|| format!("替换失败{}", file_path.display()))?;
 
     if let Err(error) = remove_file_if_exists(meta_path).await {
         // 正式文件已经就位，元数据清理失败不应导致重复下载。
@@ -353,143 +305,132 @@ async fn send_download_request(url: &str, range_start: Option<u64>) -> Result<Re
     request.send().await.context("发送文件下载请求失败")
 }
 
+async fn prepare_local_download(part_path: &Path, meta_path: &Path) -> Result<LocalDownloadState> {
+    // 先判.part是否存在
+    match fs::try_exists(part_path).await {
+        Ok(true) => (),
+        Ok(false) => return Ok(LocalDownloadState::Fresh),
+        Err(err) => {
+            log::warn!("读取续传文件状态失败{}: {err:#}", part_path.display());
+            return Ok(LocalDownloadState::Fresh);
+        }
+    };
+
+    // 再读取之前的.part.json
+    let Some(partial_meta) = load_partial_meta(meta_path).await else {
+        return Ok(LocalDownloadState::Fresh);
+    };
+
+    // 计算.part文件的md5
+    let (partial_hasher, partial_size) = hash_partial_file(part_path).await?;
+
+    // 检查上次下载的状态
+    if partial_size < partial_meta.total_size {
+        // 直接继续下载
+        Ok(LocalDownloadState::Resume {
+            meta: partial_meta,
+            hasher: partial_hasher,
+            offset: partial_size,
+        })
+    } else if partial_size == partial_meta.total_size {
+        let actual_md5 = hex::encode(partial_hasher.finalize().0);
+        if actual_md5 == partial_meta.expected_md5 {
+            // 大小和md5都一样，下完了
+            Ok(LocalDownloadState::Completed(partial_meta.expected_md5))
+        } else {
+            // 文件有错误，从头下载
+            log::warn!("完整 .part 文件的 MD5 不匹配");
+            Ok(LocalDownloadState::Fresh)
+        }
+    } else {
+        // 文件有错误，从头下载
+        log::warn!("临时文件大于服务器记录的总长度");
+        Ok(LocalDownloadState::Fresh)
+    }
+}
+
 /// 单次下载尝试：支持 Range 续传、流式写入和增量 MD5 校验。
 ///
 /// DataJson 不负责记录中间进度；中断进度只保存在 .part 和 .part.json 中。
 async fn try_download(url: &str, file_path: &Path) -> Result<String> {
-    let part_path = partial_file_path(file_path);
-    let meta_path = partial_meta_path(file_path);
+    // 组装.part文件路径和.part.json文件路径
+    let (part_path, meta_path) = {
+        let mut part_path = file_path.as_os_str().to_os_string();
+        part_path.push(".part");
 
-    let part_exists = fs::try_exists(&part_path).await?;
-    let mut stored_meta = match load_partial_meta(&meta_path).await {
-        Ok(meta) => meta,
-        Err(error) => {
-            log::warn!("续传元数据不可用，将重新下载: {error:#}");
-            reset_partial_download(&part_path, &meta_path).await?;
-            None
-        }
+        let mut meta_path = part_path.clone();
+        meta_path.push(".json");
+
+        (PathBuf::from(part_path), PathBuf::from(meta_path))
     };
 
-    // .part 和 .part.json 必须成对存在，否则无法确认已有字节属于哪个远程文件。
-    if part_exists != stored_meta.is_some() {
-        reset_partial_download(&part_path, &meta_path).await?;
-        stored_meta = None;
-    }
-
-    let mut offset = 0u64;
-    let mut hasher = md5::Context::new();
-
-    if let Some(meta) = stored_meta.as_ref() {
-        let (partial_hasher, partial_size) = hash_partial_file(&part_path).await?;
-
-        if partial_size > meta.total_size {
-            log::warn!("临时文件大于服务器记录的总长度，清理后重新下载");
-            reset_partial_download(&part_path, &meta_path).await?;
-            stored_meta = None;
-        } else if partial_size == meta.total_size {
-            let actual_md5 = hex::encode(partial_hasher.finalize().0);
-            if actual_md5 == meta.expected_md5 {
+    let (stored_meta, mut hasher, offset) =
+        match prepare_local_download(&part_path, &meta_path).await? {
+            LocalDownloadState::Fresh => (None, md5::Context::new(), 0),
+            LocalDownloadState::Resume {
+                meta,
+                hasher,
+                offset,
+            } => (Some(meta), hasher, offset),
+            LocalDownloadState::Completed(md5) => {
                 finalize_partial_file(&part_path, file_path, &meta_path).await?;
-                return Ok(meta.expected_md5.clone());
+                return Ok(md5);
             }
+        };
 
-            log::warn!("完整 .part 文件的 MD5 不匹配，清理后重新下载");
-            reset_partial_download(&part_path, &meta_path).await?;
-            stored_meta = None;
-        } else {
-            offset = partial_size;
-            hasher = partial_hasher;
-        }
-    }
-
+    // 首先根据offset是否非0来构建请求头
     let mut response = send_download_request(url, (offset > 0).then_some(offset)).await?;
-    let mut append = false;
-    let expected_body_size: u64;
-    let active_meta: Option<PartialDownloadMeta>;
+    // 用于指示后面写入part文件时是否是追加，因为服务器可能忽略我们的offset
+    let mut resume_meta = None;
 
     if offset > 0 {
         match response.status() {
-            StatusCode::PARTIAL_CONTENT => {
-                let resume_info = match parse_partial_response_meta(&response) {
-                    Ok((response_meta, range))
-                        if range.start == offset
-                            && stored_meta.as_ref() == Some(&response_meta) =>
-                    {
-                        Some((response_meta, range))
-                    }
-                    Ok(_) => {
-                        log::warn!("服务器返回的 Range 起点或资源元数据发生变化，将从头下载");
-                        None
-                    }
-                    Err(error) => {
-                        log::warn!("无法验证 206 响应，将从头下载: {error:#}");
-                        None
-                    }
-                };
-
-                if let Some((response_meta, range)) = resume_info {
-                    append = true;
-                    expected_body_size = range.end - range.start + 1;
-                    active_meta = Some(response_meta);
-                } else {
-                    // 资源版本变化或 206 响应不完整/无效：丢弃旧部分，完整重下。
-                    drop(response);
-                    response = send_download_request(url, None).await?;
-                    let meta = parse_full_response_meta(&response)?;
-                    reset_partial_download(&part_path, &meta_path).await?;
-                    hasher = md5::Context::new();
-                    expected_body_size = meta.total_size;
-                    save_partial_meta(&meta_path, &meta).await?;
-                    active_meta = Some(meta);
+            StatusCode::PARTIAL_CONTENT => match parse_partial_response_meta(&response) {
+                Ok((response_meta, range))
+                    if range.start == offset && stored_meta.as_ref() == Some(&response_meta) =>
+                {
+                    // 只有这个情况下我们可以相信服务器确实按照我们的需求给我们需要的部分
+                    resume_meta = Some(response_meta);
                 }
-            }
-            StatusCode::OK => {
-                // 服务器忽略 Range，返回完整文件。必须清空旧 .part，不能追加。
-                let meta = parse_full_response_meta(&response)?;
-                reset_partial_download(&part_path, &meta_path).await?;
-                hasher = md5::Context::new();
-                expected_body_size = meta.total_size;
-                save_partial_meta(&meta_path, &meta).await?;
-                active_meta = Some(meta);
-            }
-            StatusCode::RANGE_NOT_SATISFIABLE => {
-                // 旧偏移不再有效，先取得并验证完整响应，再清理旧部分。
-                drop(response);
-                response = send_download_request(url, None).await?;
-                let meta = parse_full_response_meta(&response)?;
-                reset_partial_download(&part_path, &meta_path).await?;
-                hasher = md5::Context::new();
-                expected_body_size = meta.total_size;
-                save_partial_meta(&meta_path, &meta).await?;
-                active_meta = Some(meta);
-            }
+                Ok(_) => log::warn!("服务器返回的 Range 起点或资源元数据发生变化，将从头下载"),
+                Err(error) => log::warn!("无法验证 206 响应，将从头下载: {error:#}"),
+            },
+            // 服务器忽略 Range，返回完整文件。必须清空旧 .part，不能追加。
+            StatusCode::OK => {}
+            // 旧偏移不再有效，先取得并验证完整响应，再清理旧部分。
+            StatusCode::RANGE_NOT_SATISFIABLE => {}
             status => bail!("Range 下载请求失败，服务器返回状态码 {status}"),
         }
-    } else {
-        let meta = parse_full_response_meta(&response)?;
-        expected_body_size = meta.total_size;
-        save_partial_meta(&meta_path, &meta).await?;
-        active_meta = Some(meta);
     }
 
-    let meta = active_meta.context("下载响应缺少有效的文件元数据")?;
+    let (remaining_size, meta, append) = match resume_meta {
+        Some(meta) => (meta.total_size - offset, meta, true),
+        None => {
+            // 现有响应无法用于完整下载时，重新发送请求
+            if offset > 0 && response.status() != StatusCode::OK {
+                response = send_download_request(url, None).await?; // RAII
+            }
+
+            // 确认响应有效后，再准备本地文件
+            let meta = parse_full_response_meta(&response)?;
+
+            remove_file_if_exists(&part_path).await?;
+            save_partial_meta(&meta_path, &meta).await?;
+            hasher = md5::Context::new();
+
+            (meta.total_size, meta, false)
+        }
+    };
+
     let received = stream_response_to_part(response, &part_path, append, &mut hasher).await?;
     ensure!(
-        received == expected_body_size,
-        "本次响应接收长度不完整：预期 {expected_body_size} 字节，实际 {received} 字节；已保留临时文件以便续传"
+        // 如果没下完，直接退出，下次再来
+        received == remaining_size,
+        "本次响应接收长度不完整：预期 {remaining_size} 字节，实际 {received} 字节；已保留临时文件以便续传"
     );
 
-    let actual_size = fs::metadata(&part_path)
-        .await
-        .with_context(|| format!("读取临时文件 {} 元数据失败", part_path.display()))?
-        .len();
-    ensure!(
-        actual_size == meta.total_size,
-        "文件尚未下载完整：预期 {} 字节，当前 {} 字节；已保留临时文件以便续传",
-        meta.total_size,
-        actual_size
-    );
-
+    // 接收字节数等于预期字节数
+    // 检查md5
     let actual_md5 = hex::encode(hasher.finalize().0);
     if actual_md5 != meta.expected_md5 {
         reset_partial_download(&part_path, &meta_path).await?;
@@ -860,6 +801,81 @@ async fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
+}
+
+#[test]
+fn check_md5_lower() {
+    let mut hasher = md5::Context::new();
+    let data = vec![0u8; 16];
+    hasher.consume(&data);
+    let md5 = hasher.finalize();
+    println!("md5 = {:x?}", md5);
+}
+
+#[tokio::test]
+async fn test_error_context() {
+    use anyhow::Context;
+    use std::path::Path;
+    use tokio::fs;
+
+    // 用于统一打印错误信息
+    fn print_error(title: &str, error: anyhow::Error) {
+        println!("\n========== {} ==========", title);
+        println!("{{}}   : {}", error);
+        println!("{{:#}} : {:#}", error);
+        println!("{{:?}} : {:?}", error);
+    }
+
+    // 1. try_exists：使用包含 NUL 字符的非法路径，
+    //    因为单纯的文件不存在只会返回 Ok(false)。
+    let path = Path::new("invalid\0path");
+
+    print_error(
+        "try_exists 不加 context",
+        fs::try_exists(path).await.unwrap_err().into(),
+    );
+
+    print_error(
+        "try_exists 加 context",
+        fs::try_exists(path)
+            .await
+            .with_context(|| format!("检查续传元数据 {} 是否存在失败", path.display()))
+            .unwrap_err(),
+    );
+
+    // 2. read_to_string：尝试将目录作为普通文件读取。
+    let path = std::env::temp_dir();
+
+    print_error(
+        "read_to_string 不加 context",
+        fs::read_to_string(&path).await.unwrap_err().into(),
+    );
+
+    print_error(
+        "read_to_string 加 context",
+        fs::read_to_string(&path)
+            .await
+            .with_context(|| format!("读取续传元数据 {} 失败", path.display()))
+            .unwrap_err(),
+    );
+
+    // 3. from_str：解析不合法的 JSON。
+    let content = "{ invalid json }";
+    let path = Path::new("test.wav.part.json");
+
+    print_error(
+        "from_str 不加 context",
+        serde_json::from_str::<serde_json::Value>(content)
+            .unwrap_err()
+            .into(),
+    );
+
+    print_error(
+        "from_str 加 context",
+        serde_json::from_str::<serde_json::Value>(content)
+            .with_context(|| format!("解析续传元数据 {} 失败", path.display()))
+            .unwrap_err(),
+    );
 }
 
 #[cfg(test)]
@@ -1235,16 +1251,21 @@ mod resume_tests {
         let first_attempt = try_download(&url, &file_path).await;
         ensure!(first_attempt.is_err(), "第一次请求应因服务器提前断开而失败");
 
-        let part_path = partial_file_path(&file_path);
+        let (part_path, meta_path) = {
+            let mut part_path = file_path.as_os_str().to_os_string();
+            part_path.push(".part");
+
+            let mut meta_path = part_path.clone();
+            meta_path.push(".json");
+
+            (PathBuf::from(part_path), PathBuf::from(meta_path))
+        };
         let part_size = fs::metadata(&part_path).await?.len();
         ensure!(
             part_size > 0 && part_size < data.len() as u64,
             "第一次中断后应保留部分数据，实际长度为 {part_size}"
         );
-        ensure!(
-            fs::try_exists(&partial_meta_path(&file_path)).await?,
-            "中断后应保留续传元数据"
-        );
+        ensure!(fs::try_exists(&meta_path).await?, "中断后应保留续传元数据");
 
         let actual_md5 = try_download(&url, &file_path).await?;
         let expected_md5 = hex::encode(md5::compute(&data).0);
@@ -1255,7 +1276,7 @@ mod resume_tests {
             "成功后应清理 .part 文件"
         );
         ensure!(
-            !fs::try_exists(&partial_meta_path(&file_path)).await?,
+            !fs::try_exists(&meta_path).await?,
             "成功后应清理 .part.json 文件"
         );
 
@@ -1277,8 +1298,15 @@ mod resume_tests {
         let data = (0..96).map(|value| (value * 3) as u8).collect::<Vec<_>>();
         let directory = tempfile::tempdir()?;
         let file_path = directory.path().join("already-complete.bin");
-        let part_path = partial_file_path(&file_path);
-        let meta_path = partial_meta_path(&file_path);
+        let (part_path, meta_path) = {
+            let mut part_path = file_path.as_os_str().to_os_string();
+            part_path.push(".part");
+
+            let mut meta_path = part_path.clone();
+            meta_path.push(".json");
+
+            (PathBuf::from(part_path), PathBuf::from(meta_path))
+        };
         let expected_md5 = hex::encode(md5::compute(&data).0);
 
         fs::write(&part_path, &data).await?;
