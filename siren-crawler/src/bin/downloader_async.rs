@@ -6,13 +6,13 @@ use futures::{StreamExt, stream};
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, HeaderMap, RANGE};
 use reqwest::{Response, StatusCode};
-use rust_crawler::api::Api;
-use rust_crawler::data_structure::Cid;
-use rust_crawler::data_structure::local::{AlbumInfo, DataJson, SongInfo};
-use rust_crawler::path_container::PathContainer;
-use rust_crawler::request::CLIENT;
-use rust_crawler::{atomic_write, logger};
 use serde::{Deserialize, Serialize};
+use siren_crawler::api::Api;
+use siren_crawler::data_structure::Cid;
+use siren_crawler::data_structure::local::{AlbumInfo, DataJson, SongInfo};
+use siren_crawler::path_container::PathContainer;
+use siren_crawler::request::CLIENT;
+use siren_crawler::{atomic_write, logger};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::fs::{self, OpenOptions};
@@ -934,7 +934,7 @@ mod md5_tests {
         StatusCode,
         header::{ACCEPT_ENCODING, CONTENT_ENCODING, HeaderMap, RANGE},
     };
-    use rust_crawler::{api::Api, request::CLIENT};
+    use siren_crawler::{api::Api, request::CLIENT};
 
     fn header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str> {
         headers

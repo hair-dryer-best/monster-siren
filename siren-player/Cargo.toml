@@ -27,6 +27,7 @@ tracing-subscriber = "0.3"
 tracing-appender = "0.2"
 unicode-width = "0.2"
 unicode-segmentation = "1"
+siren-common = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

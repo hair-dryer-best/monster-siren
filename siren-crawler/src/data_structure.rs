@@ -14,11 +14,11 @@ pub type Cid = String;
 ///
 /// 而通过 SongInfo.lyric_fmt: String，就能区分这些情况：
 ///
-/// | 情况	             | SongInfo.lyric_fmt | SongStatus.lyric |
+/// | 情况                 | SongInfo.lyric_fmt | SongStatus.lyric |
 /// |:-----------------|:-------------------|:-----------------|
-/// | 没有歌词         | 	""                 | 	None             |
-/// | 有歌词，下载失败 | "lrc"              | 	None             |
-/// | 有歌词，下载成功	 | "lrc"              | 	Some(md5)        |
+/// | 没有歌词         |     ""                 |     None             |
+/// | 有歌词，下载失败 | "lrc"              |     None             |
+/// | 有歌词，下载成功     | "lrc"              |     Some(md5)        |
 pub mod local {
     use crate::atomic_write;
     use crate::data_structure::Cid;
@@ -193,7 +193,7 @@ pub mod local {
 
             // 2. 将 json 字符串写入文件
             // 里面已有.with_context(|| format!("原子写入 {} 失败", file_path.display()))
-            atomic_write(&json_path, json_str).await?;
+            atomic_write(json_path, json_str).await?;
 
             Ok(())
         }

@@ -1,0 +1,10 @@
+[workspace]
+members = [
+    "siren-common",
+    "siren-crawler",
+    "siren-player",
+]
+resolver = "3"
+
+[workspace.dependencies]
+siren-common = { path = "siren-common" }

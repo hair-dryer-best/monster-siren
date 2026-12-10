@@ -1,0 +1,10 @@
+
+# Cargo
+target/
+
+# IDE
+.idea/
+.vscode/
+
+# Logs
+*.log

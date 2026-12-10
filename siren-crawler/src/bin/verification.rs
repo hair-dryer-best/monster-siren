@@ -1,9 +1,9 @@
 use anyhow::Result;
 use md5::Context;
-use rust_crawler::data_structure::Cid;
-use rust_crawler::data_structure::local::{DataJson, SongInfo};
-use rust_crawler::logger;
-use rust_crawler::path_container::PathContainer;
+use siren_crawler::data_structure::Cid;
+use siren_crawler::data_structure::local::{DataJson, SongInfo};
+use siren_crawler::logger;
+use siren_crawler::path_container::PathContainer;
 use std::fmt::Debug;
 use std::fs::File;
 use std::io;
