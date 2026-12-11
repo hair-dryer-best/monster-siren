@@ -1,9 +1,9 @@
 use anyhow::Result;
 use md5::Context;
-use siren_crawler::data_structure::Cid;
-use siren_crawler::data_structure::local::{DataJson, SongInfo};
+use siren_common::data_structure::Cid;
+use siren_common::data_structure::local::{DataJson, SongInfo};
+use siren_common::path_container::PathContainer;
 use siren_crawler::logger;
-use siren_crawler::path_container::PathContainer;
 use std::fmt::Debug;
 use std::fs::File;
 use std::io;
@@ -64,7 +64,7 @@ fn main() -> Result<()> {
 
     let root = "C:\\";
     // let root = r"D:\多媒体文件\音乐\test";
-    let path = PathContainer::from_root(root)?;
+    let path = PathContainer::from_root_and_init(root)?;
     let data = DataJson::try_from(&path)?;
 
     log::info!("信息加载完成");

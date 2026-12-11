@@ -7,12 +7,11 @@ use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, HeaderMap, RANGE};
 use reqwest::{Response, StatusCode};
 use serde::{Deserialize, Serialize};
-use siren_crawler::api::Api;
-use siren_crawler::data_structure::Cid;
-use siren_crawler::data_structure::local::{AlbumInfo, DataJson, SongInfo};
-use siren_crawler::path_container::PathContainer;
-use siren_crawler::request::CLIENT;
-use siren_crawler::{atomic_write, logger};
+use siren_common::atomic_write;
+use siren_common::data_structure::Cid;
+use siren_common::data_structure::local::{AlbumInfo, DataJson, SongInfo};
+use siren_common::path_container::PathContainer;
+use siren_crawler::{api::Api, logger, request::CLIENT};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::fs::{self, OpenOptions};
@@ -718,7 +717,7 @@ pub async fn download(root: &str) -> Result<()> {
     log::info!("根目录: {root}");
 
     // 初始化路径容器（创建必要目录）
-    let path = PathContainer::from_root(root)?;
+    let path = PathContainer::from_root_and_init(root)?;
 
     // 初始化数据存储（读取/创建data.json）
     let data = Mutex::new(DataJson::try_from(&path)?);
