@@ -13,6 +13,7 @@ use siren_common::data_structure::local::{AlbumInfo, DataJson, SongInfo};
 use siren_common::path_container::PathContainer;
 use siren_crawler::{api::Api, logger, request::CLIENT};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,6 +40,7 @@ enum LocalDownloadState {
 #[derive(Debug, Clone, Copy)]
 struct ContentRange {
     start: u64,
+    #[allow(dead_code)]
     end: u64,
     total: u64,
 }
@@ -113,14 +115,11 @@ fn parse_content_range(headers: &HeaderMap) -> Result<ContentRange> {
         .get("content-range")
         .context("206 响应缺少 Content-Range")?
         .to_str()
-        .context("Content-Range 不是有效字符串")?;
-    let value = value
+        .context("Content-Range 不是有效字符串")?
         .strip_prefix("bytes ")
         .context("Content-Range 不以 bytes 开头")?;
     let (range, total) = value.split_once('/').context("Content-Range 缺少总长度")?;
-    let (start, end) = range
-        .split_once('-')
-        .context("Content-Range 缺少起止位置")?;
+    let (start, end) = range.split_once('-').context("Content-Range 缺少起止位置")?;
 
     let parsed = ContentRange {
         start: start.parse().context("Content-Range 起始位置无效")?,
@@ -168,7 +167,7 @@ fn parse_full_response_meta(response: &Response) -> Result<PartialDownloadMeta> 
     })
 }
 
-fn parse_partial_response_meta(response: &Response) -> Result<(PartialDownloadMeta, ContentRange)> {
+fn parse_partial_response_meta(response: &Response) -> Result<(PartialDownloadMeta, u64)> {
     ensure!(
         response.status() == StatusCode::PARTIAL_CONTENT,
         "续传响应预期返回 206，实际为 {}",
@@ -182,7 +181,7 @@ fn parse_partial_response_meta(response: &Response) -> Result<(PartialDownloadMe
             expected_md5: parse_content_md5(response.headers())?,
             total_size: range.total,
         },
-        range,
+        range.start,
     ))
 }
 
@@ -391,8 +390,8 @@ async fn try_download(url: &str, file_path: &Path) -> Result<String> {
     if offset > 0 {
         match response.status() {
             StatusCode::PARTIAL_CONTENT => match parse_partial_response_meta(&response) {
-                Ok((response_meta, range))
-                    if range.start == offset && stored_meta.as_ref() == Some(&response_meta) =>
+                Ok((response_meta, range_start))
+                    if range_start == offset && stored_meta.as_ref() == Some(&response_meta) =>
                 {
                     // 只有这个情况下我们可以相信服务器确实按照我们的需求给我们需要的部分
                     resume_meta = Some(response_meta);
@@ -713,7 +712,7 @@ async fn download_album(
 /// # 返回值
 /// - Ok(())：所有任务处理完毕，允许存在失败任务；
 /// - Err(...)：批量下载流程本身无法正常执行。
-pub async fn download(root: &str) -> Result<()> {
+async fn download(root: &str) -> Result<()> {
     log::info!("根目录: {root}");
 
     // 初始化路径容器（创建必要目录）
@@ -761,65 +760,36 @@ pub async fn download(root: &str) -> Result<()> {
     album_progress.set_prefix("专辑");
     album_progress.set_message("失败: 0");
 
-    // buffer_unordered 保持原有并发数；单个任务失败不取消其他任务。
-    // 每个任务完成后返回 0（成功）或 1（失败），最后分别统计失败数量。
-    let (failed_songs, failed_albums) = tokio::join!(
-        stream::iter(&song_cids)
-            .map(|cid| {
-                let path = &path;
-                let data = &data;
-                async move {
-                    match download_song(cid, path, data).await {
-                        Ok(()) => 0usize,
-                        Err(e) => {
-                            log::error!("歌曲 {cid} 任务失败: {e:#}");
-                            1
-                        }
-                    }
-                }
-            })
-            .buffer_unordered(3)
-            .fold(0usize, |count, failed| {
-                let count = count + failed;
-                if failed != 0 {
-                    song_progress.set_message(format!("失败: {count}"));
-                }
-                song_progress.inc(1);
-                async move { count }
-            }),
-        stream::iter(&album_cids)
-            .map(|cid| {
-                let path = &path;
-                let data = &data;
-                async move {
-                    match download_album(cid, path, data).await {
-                        Ok(()) => 0usize,
-                        Err(e) => {
-                            log::error!("专辑 {cid} 任务失败: {e:#}");
-                            1
-                        }
-                    }
-                }
-            })
-            .buffer_unordered(6)
-            .fold(0usize, |count, failed| {
-                let count = count + failed;
-                if failed != 0 {
-                    album_progress.set_message(format!("失败: {count}"));
-                }
-                album_progress.inc(1);
-                async move { count }
-            })
-    );
+    let path = &path;
+    let data = &data;
+    let song_progress = &song_progress;
+    let album_progress = &album_progress;
+    let failed_song_count = &AtomicUsize::new(0);
+    let failed_album_count = &AtomicUsize::new(0);
+    let song_jobs = stream::iter(song_cids).for_each_concurrent(3, |cid| async move {
+        if let Err(e) = download_song(&cid, path, data).await {
+            log::error!("歌曲 {cid} 任务失败: {e:#}");
+
+            failed_song_count.fetch_add(1, Ordering::Relaxed);
+            song_progress.set_message(format!("失败: {failed_song_count:?}"));
+        }
+        song_progress.inc(1);
+    });
+    let album_jobs = stream::iter(album_cids).for_each_concurrent(6, |cid| async move {
+        if let Err(e) = download_album(&cid, path, data).await {
+            log::error!("专辑 {cid} 任务失败: {e:#}");
+
+            failed_album_count.fetch_add(1, Ordering::Relaxed);
+            album_progress.set_message(format!("失败: {failed_album_count:?}"));
+        }
+        album_progress.inc(1);
+    });
+    tokio::join!(song_jobs, album_jobs);
 
     song_progress.finish();
     album_progress.finish();
 
-    log::info!(
-        "任务处理完毕：歌曲 {} 项，失败 {failed_songs} 项；专辑 {} 项，失败 {failed_albums} 项",
-        song_cids.len(),
-        album_cids.len()
-    );
+    log::info!("任务处理完毕");
 
     Ok(())
 }
@@ -834,11 +804,19 @@ async fn main() -> std::process::ExitCode {
     #[cfg(debug_assertions)]
     log::info!("正在debug");
 
-    let root = if cfg!(debug_assertions) {
-        r"D:\多媒体文件\音乐\test"
+    let root = if cfg!(windows) {
+        if cfg!(debug_assertions) {
+            r"D:\多媒体文件\音乐\test"
+        } else {
+            r"C:\"
+            // r"D:\多媒体文件\音乐\"
+        }
     } else {
-        r"C:\"
-        // r"D:\多媒体文件\音乐\"
+        if cfg!(debug_assertions) {
+            "/home/dr/Music/test"
+        } else {
+            "/home/dr/Music"
+        }
     };
 
     match download(root).await {
