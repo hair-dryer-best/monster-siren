@@ -13,8 +13,11 @@ use ratatui::{
 pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Focus::Sources;
     let block = Block::default()
-        .title(if focused { "Sorces [ACTIVE]" } else { "Sorces "} )
-        // .title(" Sources ")
+        .title(if focused {
+            "Sources [ACTIVE]"
+        } else {
+            "Sources "
+        })
         .borders(Borders::ALL)
         .border_style(Style::default().fg(if focused {
             THEME.focused

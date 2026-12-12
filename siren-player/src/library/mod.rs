@@ -1,5 +1,4 @@
 pub mod catalog;
-pub mod fallback_scan;
 pub mod metadata;
 
 use crate::{db::Repository, error::CatalogError, lyrics::Lyrics, model::*};
@@ -16,7 +15,6 @@ use std::{
 pub enum LibraryCommand {
     Refresh {
         root: PathBuf,
-        fallback: bool,
     },
     Lyrics {
         path: Option<PathBuf>,
@@ -79,7 +77,7 @@ impl LibraryHandle {
                                 .unwrap_or_default();
                             let _ = tx.send(LibraryEvent::Lyrics { lyrics, generation });
                         }
-                        LibraryCommand::Refresh { root, fallback } => {
+                        LibraryCommand::Refresh { root } => {
                             if previous_root.as_ref() != Some(&root) {
                                 previous = match repository.load_cache(&root) {
                                     Ok(cache) => cache.unwrap_or_default(),
@@ -90,17 +88,14 @@ impl LibraryHandle {
                                 };
                                 previous_root = Some(root.clone());
                             }
-                            let result = if fallback && root.join("Monster Siren").is_dir() {
-                                fallback_scan::scan(&root, &flag).map(|(s, w)| (Some(s), w))
-                            } else {
-                                catalog::MonsterSirenCatalogReader::read(&root, &previous, &flag)
-                                    .map(|s| (s, Vec::new()))
-                            };
+                            let result =
+                                catalog::MonsterSirenCatalogReader::read(&root, &previous, &flag);
                             match result {
-                                Ok((Some(snapshot), mut warnings)) => {
+                                Ok(Some(snapshot)) => {
                                     if flag.load(Ordering::Relaxed) {
                                         break;
                                     }
+                                    let mut warnings = vec![];
                                     if let Err(e) = repository.save_cache(&root, &snapshot) {
                                         warnings
                                             .push(format!("Cache persistence unavailable: {e}"));
@@ -111,7 +106,7 @@ impl LibraryHandle {
                                     previous = snapshot.clone();
                                     let _ = tx.send(LibraryEvent::Snapshot { snapshot, warnings });
                                 }
-                                Ok((None, _)) => {
+                                Ok(None) => {
                                     let _ = tx.send(LibraryEvent::Empty);
                                 }
                                 Err(CatalogError::Offline(_)) => {
@@ -119,8 +114,7 @@ impl LibraryHandle {
                                     let _ = tx.send(LibraryEvent::Snapshot {
                                         snapshot,
                                         warnings: vec![format!(
-                                            "Library offline — showing cached metadata: {}",
-                                            root.display()
+                                            "Library offline — showing cached metadata: {root:?}"
                                         )],
                                     });
                                 }

@@ -129,21 +129,6 @@ fn albums_keep_canonical_order_and_escape_returns_to_list() {
     assert!(matches!(app.browser, BrowserMode::Albums));
 }
 #[test]
-fn empty_catalog_prompts_and_defaults_to_no() {
-    let mut app = app();
-    let mut db = Repository::memory().unwrap();
-    app.on_library(LibraryEvent::Empty);
-    assert!(matches!(app.mode, UiMode::Confirm { yes: false, .. }));
-    assert!(app.handle_action(Action::Enter, &mut db).is_empty());
-    assert!(!app.loading);
-    app.on_library(LibraryEvent::Empty);
-    let effects = app.handle_action(Action::ConfirmYes, &mut db);
-    assert!(effects.iter().any(|e| matches!(
-        e,
-        Effect::Library(siren_player::library::LibraryCommand::Refresh { fallback: true, .. })
-    )));
-}
-#[test]
 fn malformed_catalog_does_not_offer_fallback_or_autoplay() {
     let mut app = app();
     app.on_library(LibraryEvent::Error("Catalog error".into()));

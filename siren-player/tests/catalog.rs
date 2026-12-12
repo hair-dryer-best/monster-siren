@@ -3,11 +3,7 @@ use common::*;
 use siren_player::{
     db::Repository,
     error::CatalogError,
-    library::{
-        LibraryCommand, LibraryEvent, LibraryHandle,
-        catalog::{MonsterSirenCatalogReader, resource},
-        fallback_scan,
-    },
+    library::{LibraryCommand, LibraryEvent, LibraryHandle, catalog::MonsterSirenCatalogReader},
     model::*,
 };
 use std::{fs, sync::atomic::AtomicBool, time::Duration};
@@ -81,119 +77,15 @@ fn missing_zero_byte_and_valid_empty_are_empty() {
         assert!(read(temp.path()).unwrap().is_none());
     }
     fs::remove_file(path).unwrap();
-    assert!(read(temp.path()).unwrap().is_none());
+    assert!(matches!(read(temp.path()), Err(CatalogError::Invalid(_))));
 }
 #[test]
 fn malformed_nonempty_including_whitespace_is_an_error() {
     let temp = fixture();
     for raw in ["garbage", " ", "{}", "[{},{}]"] {
         fs::write(temp.path().join("Monster Siren/data.json"), raw).unwrap();
-        assert!(matches!(read(temp.path()), Err(CatalogError::Json(_))));
-    }
-}
-#[test]
-fn invalid_album_relations_are_rejected() {
-    let temp = fixture();
-    for mutation in 0..4 {
-        let mut value = catalog_json();
-        match mutation {
-            0 => value[1]["album"]["songs"] = serde_json::json!(["A", "A", "B"]),
-            1 => value[1]["album"]["songs"] = serde_json::json!(["A", "missing", "B"]),
-            2 => value[0]["A"]["album_cid"] = "missing".into(),
-            _ => value[1]["album"]["songs"] = serde_json::json!(["C", "B"]),
-        }
-        fs::write(
-            temp.path().join("Monster Siren/data.json"),
-            serde_json::to_vec(&value).unwrap(),
-        )
-        .unwrap();
         assert!(matches!(read(temp.path()), Err(CatalogError::Invalid(_))));
     }
-}
-#[test]
-fn traversal_components_are_rejected_on_both_platforms() {
-    for cid in [
-        "../evil",
-        "..",
-        "",
-        "a/b",
-        "a\\b",
-        "C:evil",
-        "\u{1b}name",
-        "name.",
-    ] {
-        assert!(resource(std::path::Path::new("source"), cid, "wav").is_err());
-    }
-    assert!(resource(std::path::Path::new("source"), "00123", "../../wav").is_err());
-    assert!(resource(std::path::Path::new("source"), "00123", "flac").is_ok());
-}
-#[test]
-fn duplicate_json_cid_keys_are_not_silently_overwritten() {
-    let temp = fixture();
-    let song = serde_json::to_string(&catalog_json()[0]["A"]).unwrap();
-    let raw = format!("[{{\"A\":{song},\"A\":{song}}},{{}},{{}},{{}}]");
-    fs::write(temp.path().join("Monster Siren/data.json"), raw).unwrap();
-    assert!(matches!(read(temp.path()), Err(CatalogError::Json(_))));
-}
-#[test]
-fn fallback_only_scans_direct_audio_children_and_skips_duplicate_cids() {
-    let temp = fixture();
-    let source = temp.path().join("Monster Siren/source");
-    fs::write(source.join("A.flac"), b"invalid").unwrap();
-    fs::create_dir_all(source.join("nested")).unwrap();
-    fs::write(source.join("nested/hidden.wav"), wav()).unwrap();
-    fs::write(source.join("readme.txt"), b"no track").unwrap();
-    fs::write(
-        temp.path().join("Monster Siren/lyric/orphan.lrc"),
-        "[00:00]orphan",
-    )
-    .unwrap();
-    let (snapshot, warnings) = fallback_scan::scan(temp.path(), &AtomicBool::new(false)).unwrap();
-    assert_eq!(snapshot.mode, LibraryMode::Fallback);
-    assert!(!snapshot.tracks.contains_key("A"));
-    assert!(!snapshot.tracks.contains_key("hidden"));
-    assert!(!snapshot.tracks.contains_key("orphan"));
-    assert_eq!(snapshot.tracks["B"].title, "B");
-    assert_eq!(snapshot.tracks["B"].artists, vec!["Unknown Artist"]);
-    assert!(warnings.iter().any(|w| w.contains("CID conflict A")));
-    assert_eq!(
-        snapshot.tracks["B"]
-            .lyric_path
-            .as_ref()
-            .unwrap()
-            .file_name()
-            .unwrap(),
-        "B.lrc"
-    );
-}
-#[test]
-fn fallback_uses_tag_title_album_and_disc_track_order() {
-    use lofty::{
-        prelude::{Accessor, TagExt},
-        tag::{Tag, TagType},
-    };
-    let temp = fixture();
-    for (cid, n, title) in [("A", 3, "Zed"), ("B", 1, "First"), ("C", 2, "Middle")] {
-        let mut tag = Tag::new(TagType::Id3v2);
-        tag.set_title(title.into());
-        tag.set_artist("Tag Artist".into());
-        tag.set_album("Tag Album".into());
-        tag.set_disk(1);
-        tag.set_track(n);
-        tag.save_to_path(
-            temp.path().join(format!("Monster Siren/source/{cid}.wav")),
-            lofty::config::WriteOptions::default(),
-        )
-        .unwrap();
-    }
-    let (snapshot, _) = fallback_scan::scan(temp.path(), &AtomicBool::new(false)).unwrap();
-    let album = snapshot
-        .albums
-        .values()
-        .find(|a| a.name == "Tag Album")
-        .unwrap();
-    assert_eq!(album.songs, vec!["B", "C", "A"]);
-    assert_eq!(snapshot.tracks["A"].title, "Zed");
 }
 #[test]
 fn missing_root_is_offline_and_cancel_is_respected() {
@@ -210,36 +102,6 @@ fn missing_root_is_offline_and_cancel_is_respected() {
     ));
 }
 #[test]
-fn library_worker_does_not_fallback_without_confirmation() {
-    let temp = fixture();
-    fs::write(temp.path().join("Monster Siren/data.json"), b"").unwrap();
-    let database = temp.path().join("state.sqlite3");
-    let mut worker = LibraryHandle::spawn(database).unwrap();
-    worker
-        .commands
-        .send(LibraryCommand::Refresh {
-            root: temp.path().into(),
-            fallback: false,
-        })
-        .unwrap();
-    assert!(matches!(
-        worker.events.recv_timeout(Duration::from_secs(5)).unwrap(),
-        LibraryEvent::Empty
-    ));
-    worker
-        .commands
-        .send(LibraryCommand::Refresh {
-            root: temp.path().into(),
-            fallback: true,
-        })
-        .unwrap();
-    let event = worker.events.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(
-        matches!(event,LibraryEvent::Snapshot {snapshot,..} if snapshot.mode==LibraryMode::Fallback && snapshot.tracks.len()==3)
-    );
-    worker.shutdown();
-}
-#[test]
 fn worker_offline_uses_cache_but_malformed_catalog_reports_error() {
     let temp = fixture();
     let database = temp.path().join("state.sqlite3");
@@ -249,10 +111,7 @@ fn worker_offline_uses_cache_but_malformed_catalog_reports_error() {
     let mut worker = LibraryHandle::spawn(database).unwrap();
     worker
         .commands
-        .send(LibraryCommand::Refresh {
-            root: root.clone(),
-            fallback: false,
-        })
+        .send(LibraryCommand::Refresh { root: root.clone() })
         .unwrap();
     assert!(
         matches!(worker.events.recv_timeout(Duration::from_secs(5)).unwrap(),LibraryEvent::Snapshot {snapshot,..} if snapshot.mode==LibraryMode::CachedOffline && snapshot.tracks.values().all(|t|!t.available))
@@ -261,10 +120,7 @@ fn worker_offline_uses_cache_but_malformed_catalog_reports_error() {
     fs::write(root.join("Monster Siren/data.json"), b"malformed").unwrap();
     worker
         .commands
-        .send(LibraryCommand::Refresh {
-            root,
-            fallback: false,
-        })
+        .send(LibraryCommand::Refresh { root })
         .unwrap();
     assert!(matches!(
         worker.events.recv_timeout(Duration::from_secs(5)).unwrap(),

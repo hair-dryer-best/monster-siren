@@ -50,9 +50,6 @@ pub fn draw(frame: &mut Frame, app: &App) {
             ),
             UiMode::Confirm { kind, yes } => {
                 let question = match kind {
-                    ConfirmKind::Fallback => {
-                        "当前 Catalog 中没有歌曲。\n是否扫描 source/ 目录？".into()
-                    }
                     ConfirmKind::DeletePlaylist(id) => format!(
                         "Delete playlist “{}”?",
                         sanitize_for_terminal(

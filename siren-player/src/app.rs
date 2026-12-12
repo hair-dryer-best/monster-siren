@@ -27,7 +27,6 @@ pub enum TextInputKind {
 }
 #[derive(Clone, Debug)]
 pub enum ConfirmKind {
-    Fallback,
     DeletePlaylist(i64),
 }
 #[derive(Clone, Debug, Default)]
@@ -103,8 +102,6 @@ pub struct App {
     pub root: Option<PathBuf>,
     search: SearchIndex,
     restored: Option<RuntimeState>,
-    fallback_confirmed: bool,
-    pending_empty: bool,
     album_return: Option<AlbumListPosition>,
     source_positions: HashMap<BrowserMode, BrowserPosition>,
 }
@@ -150,8 +147,6 @@ impl App {
             root,
             search: SearchIndex::default(),
             restored: Some(state),
-            fallback_confirmed: false,
-            pending_empty: false,
             album_return: None,
             source_positions: HashMap::new(),
         };
@@ -324,11 +319,8 @@ impl App {
                 .and_then(|cid| self.visible.iter().position(|candidate| candidate == cid))
                 .unwrap_or(saved.index)
                 .min(self.visible.len().saturating_sub(1));
-            self.browser_viewport.restore_row(
-                self.browser_selected,
-                saved.row,
-                self.visible.len(),
-            );
+            self.browser_viewport
+                .restore_row(self.browser_selected, saved.row, self.visible.len());
         }
     }
 
@@ -450,10 +442,7 @@ impl App {
         };
         self.loading = true;
         self.notice = "Loading library…".into();
-        vec![Effect::Library(LibraryCommand::Refresh {
-            root,
-            fallback: self.fallback_confirmed,
-        })]
+        vec![Effect::Library(LibraryCommand::Refresh { root })]
     }
     pub fn on_library(&mut self, event: LibraryEvent) -> Vec<Effect> {
         match event {
@@ -496,8 +485,6 @@ impl App {
                     self.playback.restore(&state, &self.library);
                 }
                 self.notice = "No tracks".into();
-                self.pending_empty = true;
-                self.maybe_confirm_empty();
             }
             LibraryEvent::Error(message) => {
                 self.loading = false;
@@ -527,15 +514,6 @@ impl App {
     pub fn show_error(&mut self, message: String) {
         tracing::error!(%message);
         self.error = Some(message);
-    }
-    fn maybe_confirm_empty(&mut self) {
-        if self.pending_empty && matches!(self.mode, UiMode::Normal) && self.error.is_none() {
-            self.pending_empty = false;
-            self.mode = UiMode::Confirm {
-                kind: ConfirmKind::Fallback,
-                yes: false,
-            };
-        }
     }
     fn reload_playlists(&mut self, db: &Repository) {
         let selected_source = self.source_browser(self.source_selected);
@@ -569,7 +547,6 @@ impl App {
         if self.error.is_some() {
             if matches!(action, Action::Enter | Action::Cancel) {
                 self.error = None;
-                self.maybe_confirm_empty();
             }
             return Vec::new();
         }
@@ -581,7 +558,6 @@ impl App {
                     Action::ClearInput => text.clear(),
                     Action::Cancel => {
                         self.mode = UiMode::Normal;
-                        self.maybe_confirm_empty();
                         return Vec::new();
                     }
                     Action::Enter => {
@@ -593,7 +569,6 @@ impl App {
                             Ok(()) => {
                                 self.mode = UiMode::Normal;
                                 self.reload_playlists(db);
-                                self.maybe_confirm_empty();
                             }
                             Err(e) => self.show_error(e.to_string()),
                         }
@@ -623,10 +598,6 @@ impl App {
                     self.mode = UiMode::Normal;
                     if accept {
                         match kind {
-                            ConfirmKind::Fallback => {
-                                self.fallback_confirmed = true;
-                                return self.refresh();
-                            }
                             ConfirmKind::DeletePlaylist(id) => {
                                 if let Err(e) = db.delete_playlist(id) {
                                     self.show_error(e.to_string());
@@ -635,7 +606,6 @@ impl App {
                             }
                         }
                     }
-                    self.maybe_confirm_empty();
                 } else {
                     self.mode = UiMode::Confirm { kind, yes };
                 }
@@ -652,7 +622,6 @@ impl App {
                     }
                     Action::Cancel => {
                         self.mode = UiMode::Normal;
-                        self.maybe_confirm_empty();
                         return Vec::new();
                     }
                     Action::Enter => {
@@ -667,7 +636,6 @@ impl App {
                             self.reload_playlists(db);
                         }
                         self.mode = UiMode::Normal;
-                        self.maybe_confirm_empty();
                         return Vec::new();
                     }
                     _ => {}
@@ -682,7 +650,6 @@ impl App {
                 match action {
                     Action::Cancel | Action::Help => {
                         self.mode = UiMode::Normal;
-                        self.maybe_confirm_empty();
                         return Vec::new();
                     }
                     Action::MoveDown => {
@@ -714,7 +681,6 @@ impl App {
                 }
                 Action::Cancel => {
                     self.close_search();
-                    self.maybe_confirm_empty();
                     return Vec::new();
                 }
                 _ => {}
@@ -755,7 +721,9 @@ impl App {
                             self.browser_viewport.rows().saturating_sub(1),
                             len,
                         ),
-                        _ => self.browser_viewport.follow(previous, self.browser_selected, len),
+                        _ => self
+                            .browser_viewport
+                            .follow(previous, self.browser_selected, len),
                     }
                 }
                 self.selection_since = self.now;
@@ -926,7 +894,6 @@ impl App {
             }
             _ => None,
         };
-        self.maybe_confirm_empty();
         self.player_effect(command)
     }
     pub fn runtime_state(&self) -> RuntimeState {

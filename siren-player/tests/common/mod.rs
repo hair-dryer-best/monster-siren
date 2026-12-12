@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 use siren_player::{app::App, model::*};
+use siren_common::path_container::PathContainer;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -71,9 +72,8 @@ pub fn catalog_json() -> serde_json::Value {
 }
 pub fn fixture() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
+    let _ = PathContainer::from_root_and_init(temp.path()).unwrap();
     let base = temp.path().join("Monster Siren");
-    std::fs::create_dir_all(base.join("source")).unwrap();
-    std::fs::create_dir_all(base.join("lyric")).unwrap();
     std::fs::write(
         base.join("data.json"),
         serde_json::to_vec(&catalog_json()).unwrap(),
