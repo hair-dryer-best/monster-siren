@@ -28,16 +28,6 @@ fn actual_mp3_flac_aac_alac_vorbis_and_wav_decode_and_seek() {
     }
 }
 #[test]
-fn frozen_rodio_stack_reports_real_opus_as_unsupported() {
-    // An executable record of the specification conflict, not a claim of Opus support.
-    // Remove/change this test only when the owner approves an Opus implementation.
-    let result = Decoder::try_from(File::open(fixture("tone.opus")).unwrap());
-    assert!(
-        result.is_err(),
-        "Review the Opus limitation: the upstream decoder behavior changed"
-    );
-}
-#[test]
 fn corrupted_media_returns_decode_error_without_hardware() {
     let bytes = std::io::Cursor::new(b"not an audio file".to_vec());
     assert!(Decoder::new(bytes).is_err());

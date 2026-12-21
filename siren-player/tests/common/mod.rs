@@ -1,10 +1,9 @@
 #![allow(dead_code)]
-use siren_player::{app::App, model::*};
 use siren_common::path_container::PathContainer;
+use siren_player::{app::App, model::*};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    time::Duration,
 };
 
 pub fn library() -> LibrarySnapshot {
@@ -23,12 +22,8 @@ pub fn library() -> LibrarySnapshot {
                 title: title.into(),
                 artists: vec!["Artist".into(), "音乐人".into()],
                 album_cid: Some("album".into()),
-                duration: Some(Duration::from_secs(10)),
-                source_fmt: Some("wav".into()),
-                lyric_fmt: Some("lrc".into()),
                 lyric_path: None,
                 available: true,
-                stamp: None,
             },
         );
     }
@@ -54,13 +49,10 @@ pub fn app() -> App {
     let mut app = App::new(
         RuntimeState::default(),
         HashSet::new(),
-        Vec::new(),
-        Some(PathBuf::from("music")),
+        Playlists::default(),
+        PathBuf::from("music"),
     );
-    app.on_library(siren_player::library::LibraryEvent::Snapshot {
-        snapshot: library(),
-        warnings: Vec::new(),
-    });
+    app.on_library(siren_player::library::LibraryEvent::Snapshot(library()));
     app
 }
 pub fn catalog_json() -> serde_json::Value {
@@ -72,7 +64,9 @@ pub fn catalog_json() -> serde_json::Value {
 }
 pub fn fixture() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
-    let _ = PathContainer::from_root_and_init(temp.path()).unwrap();
+    let path = PathContainer::from_root(temp.path());
+    std::fs::create_dir_all(&path.source).unwrap();
+    std::fs::create_dir_all(&path.lyric).unwrap();
     let base = temp.path().join("Monster Siren");
     std::fs::write(
         base.join("data.json"),

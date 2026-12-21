@@ -1,5 +1,4 @@
 use crate::{
-    db::Repository,
     input::{Action, InputMode},
     library::{LibraryCommand, LibraryEvent},
     lyrics::Lyrics,
@@ -8,6 +7,7 @@ use crate::{
     search::SearchIndex,
     viewport::BrowserViewport,
 };
+use siren_common::data_structure::Cid;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -23,11 +23,11 @@ pub enum Focus {
 #[derive(Clone, Debug)]
 pub enum TextInputKind {
     Create,
-    Rename(i64),
+    Rename(u64),
 }
 #[derive(Clone, Debug)]
 pub enum ConfirmKind {
-    DeletePlaylist(i64),
+    DeletePlaylist(u64),
 }
 #[derive(Clone, Debug, Default)]
 pub enum UiMode {
@@ -79,7 +79,7 @@ pub struct App {
     pub library: LibrarySnapshot,
     pub playback: PlaybackState,
     pub favorites: HashSet<Cid>,
-    pub playlists: Vec<Playlist>,
+    pub playlists: Playlists,
     pub source_selected: usize,
     pub browser: BrowserMode,
     pub browser_selected: usize,
@@ -99,7 +99,7 @@ pub struct App {
     pub picker_since: Instant,
     pub track_since: Instant,
     pub lyric_since: Instant,
-    pub root: Option<PathBuf>,
+    pub root: PathBuf,
     search: SearchIndex,
     restored: Option<RuntimeState>,
     album_return: Option<AlbumListPosition>,
@@ -110,8 +110,8 @@ impl App {
     pub fn new(
         state: RuntimeState,
         favorites: HashSet<Cid>,
-        playlists: Vec<Playlist>,
-        root: Option<PathBuf>,
+        playlists: Playlists,
+        root: PathBuf,
     ) -> Self {
         let now = Instant::now();
         let mut playback = PlaybackState::default();
@@ -248,7 +248,7 @@ impl App {
         }
         self.visible.get(self.browser_selected).cloned()
     }
-    fn selected_playlist(&self) -> Option<i64> {
+    fn selected_playlist(&self) -> Option<u64> {
         if self.focus == Focus::Sources {
             self.playlists
                 .get(self.source_selected.checked_sub(3)?)
@@ -437,18 +437,16 @@ impl App {
         if self.loading {
             return Vec::new();
         }
-        let Some(root) = self.root.clone() else {
-            return Vec::new();
-        };
+        let root = self.root.clone();
         self.loading = true;
         self.notice = "Loading library…".into();
         vec![Effect::Library(LibraryCommand::Refresh { root })]
     }
     pub fn on_library(&mut self, event: LibraryEvent) -> Vec<Effect> {
         match event {
-            LibraryEvent::Snapshot { snapshot, warnings } => {
+            LibraryEvent::Snapshot(snapshot) => {
                 self.loading = false;
-                self.notice = warnings.join(" | ");
+                self.notice.clear();
                 self.library = snapshot;
                 if let Some(state) = self.restored.take() {
                     self.playback.restore(&state, &self.library);
@@ -515,31 +513,25 @@ impl App {
         tracing::error!(%message);
         self.error = Some(message);
     }
-    fn reload_playlists(&mut self, db: &Repository) {
+    fn reload_playlists(&mut self) {
         let selected_source = self.source_browser(self.source_selected);
-        match db.playlists() {
-            Ok(p) => {
-                self.playlists = p;
-                // Remove deleted IDs before SQLite can reuse one for a new list.
-                let playlists = &self.playlists;
-                self.source_positions.retain(|source, _| match source {
-                    BrowserMode::Tracks(PlaybackSource::Playlist(id)) => {
-                        playlists.iter().any(|playlist| playlist.id == *id)
-                    }
-                    _ => true,
-                });
-                if let BrowserMode::Tracks(PlaybackSource::Playlist(id)) = selected_source
-                    && let Some(index) = self.playlists.iter().position(|p| p.id == id)
-                {
-                    self.source_selected = index + 3;
-                }
-                self.fix_browser();
-                self.rebuild_view();
+        // Remove deleted IDs before SQLite can reuse one for a new list.
+        let playlists = &self.playlists;
+        self.source_positions.retain(|source, _| match source {
+            BrowserMode::Tracks(PlaybackSource::Playlist(id)) => {
+                playlists.iter().any(|playlist| playlist.id == *id)
             }
-            Err(e) => self.show_error(e.to_string()),
+            _ => true,
+        });
+        if let BrowserMode::Tracks(PlaybackSource::Playlist(id)) = selected_source
+            && let Some(index) = self.playlists.iter().position(|p| p.id == id)
+        {
+            self.source_selected = index + 3;
         }
+        self.fix_browser();
+        self.rebuild_view();
     }
-    pub fn handle_action(&mut self, action: Action, db: &mut Repository) -> Vec<Effect> {
+    pub fn handle_action(&mut self, action: Action) -> Vec<Effect> {
         if action == Action::Quit {
             self.quit = true;
             return Vec::new();
@@ -562,13 +554,18 @@ impl App {
                     }
                     Action::Enter => {
                         let result = match kind {
-                            TextInputKind::Create => db.create_playlist(&text).map(|_| ()),
-                            TextInputKind::Rename(id) => db.rename_playlist(id, &text),
+                            TextInputKind::Create => {
+                                self.playlists.create_playlist(&text).ok_or("创建失败")
+                            }
+                            TextInputKind::Rename(id) => self
+                                .playlists
+                                .rename_playlist(id, &text)
+                                .ok_or("重命名失败"),
                         };
                         match result {
                             Ok(()) => {
                                 self.mode = UiMode::Normal;
-                                self.reload_playlists(db);
+                                self.reload_playlists();
                             }
                             Err(e) => self.show_error(e.to_string()),
                         }
@@ -599,10 +596,8 @@ impl App {
                     if accept {
                         match kind {
                             ConfirmKind::DeletePlaylist(id) => {
-                                if let Err(e) = db.delete_playlist(id) {
-                                    self.show_error(e.to_string());
-                                }
-                                self.reload_playlists(db);
+                                self.playlists.delete_playlist(id);
+                                self.reload_playlists();
                             }
                         }
                     }
@@ -626,14 +621,11 @@ impl App {
                     }
                     Action::Enter => {
                         if let Some(p) = self.playlists.get(selected) {
-                            match db.add_track(p.id, &cid) {
-                                Ok(true) => self.notice = "Track added to playlist".into(),
-                                Ok(false) => {
-                                    self.notice = "Track is already in that playlist".into()
-                                }
-                                Err(e) => self.show_error(e.to_string()),
+                            match self.playlists.add_track(p.id, &cid) {
+                                true => self.notice = "Track added to playlist".into(),
+                                false => self.notice = "Track is already in that playlist".into(),
                             }
-                            self.reload_playlists(db);
+                            self.reload_playlists();
                         }
                         self.mode = UiMode::Normal;
                         return Vec::new();
@@ -820,14 +812,8 @@ impl App {
             }
             Action::ToggleFavorite => {
                 if let Some(cid) = self.selected_track() {
-                    match db.toggle_favorite(&cid) {
-                        Ok(true) => {
-                            self.favorites.insert(cid);
-                        }
-                        Ok(false) => {
-                            self.favorites.remove(&cid);
-                        }
-                        Err(e) => self.show_error(e.to_string()),
+                    if !self.favorites.remove(&cid) {
+                        self.favorites.insert(cid);
                     }
                     self.rebuild_view();
                 }
@@ -842,7 +828,7 @@ impl App {
             }
             Action::RenamePlaylist => {
                 if let Some(id) = self.selected_playlist()
-                    && let Some(p) = self.playlists.iter().find(|p| p.id == id)
+                    && let Some(p) = self.playlists.get_by_id(id)
                 {
                     self.mode = UiMode::TextInput {
                         kind: TextInputKind::Rename(id),
@@ -875,15 +861,12 @@ impl App {
             | Action::MovePlaylistTrackUp
             | Action::MovePlaylistTrackDown => {
                 if let (Some(id), Some(cid)) = (self.selected_playlist(), self.selected_track()) {
-                    let result = match action {
-                        Action::RemoveFromPlaylist => db.remove_track(id, &cid),
-                        Action::MovePlaylistTrackUp => db.move_track(id, &cid, -1),
-                        _ => db.move_track(id, &cid, 1),
-                    };
-                    if let Err(e) = result {
-                        self.show_error(e.to_string());
+                    match action {
+                        Action::RemoveFromPlaylist => self.playlists.remove_track(id, &cid),
+                        Action::MovePlaylistTrackUp => self.playlists.move_track(id, &cid, -1),
+                        _ => self.playlists.move_track(id, &cid, 1),
                     }
-                    self.reload_playlists(db);
+                    self.reload_playlists();
                 }
                 None
             }

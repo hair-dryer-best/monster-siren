@@ -28,6 +28,7 @@ pub mod local {
     use std::collections::HashMap;
     use std::convert::TryFrom;
     use std::fs;
+    use std::io::ErrorKind;
 
     /// # A SongInfo example
     /// ```json
@@ -172,20 +173,11 @@ pub mod local {
     );
 
     impl DataJson {
-        pub fn to_json_string_pretty(&self) -> Result<String> {
-            serde_json::to_string_pretty(self).context("json美化序列化失败")
-        }
-
         pub async fn save_to(&self, path: &PathContainer) -> Result<()> {
-            let json_path = path.data_json();
-
-            // 1. 将 DataJson 实例序列化为 json 字符串
-            // 里面已有.context("json美化序列化失败")
-            let json_str = self.to_json_string_pretty()?;
+            let json = serde_json::to_vec_pretty(self)?;
 
             // 2. 将 json 字符串写入文件
-            // 里面已有.with_context(|| format!("原子写入 {} 失败", file_path.display()))
-            atomic_write(json_path, json_str).await?;
+            atomic_write(&path.data_json, json).await?;
 
             Ok(())
         }
@@ -242,76 +234,23 @@ pub mod local {
 
         /// data.json只用最开始读取一遍，它不读完其他活都没法干，所以不要async
         fn try_from(path: &PathContainer) -> Result<Self> {
-            let json_path = path.data_json();
-            let content = fs::read_to_string(json_path)
-                .with_context(|| format!("{}读取失败", json_path.display()))?;
+            let json_path = &path.data_json;
 
-            match content.is_empty() {
-                true => Ok(DataJson::default()),
-                false => serde_json::from_str(&content)
-                    .with_context(|| format!("{}反序列化失败", json_path.display())),
+            // 1. 保存时atomic_write自动创建文件和父目录，这里无需创建。
+            // 2. 目前在无文件和空文件时都返回default没有问题，
+            //    调用处理论上只关心数据，不用分清有没有文件，
+            match fs::read_to_string(json_path) {
+                Ok(content) if content.is_empty() => Ok(Self::default()),
+                Ok(content) => serde_json::from_str(&content)
+                    .with_context(|| format!("{json_path:?}反序列化失败")),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
+                Err(e) => Err(e).with_context(|| format!("{json_path:?}读取失败")),
             }
         }
     }
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     pub struct LikeJson(pub Vec<Cid>);
-
-    impl LikeJson {
-        /// 将数据美化格式化为 json 字符串
-        ///
-        /// # Errors
-        /// 此函数返回的错误已经包含了充分的上下文信息，无需再包裹额外的 context。
-        pub fn to_json_string_pretty(&self) -> serde_json::Result<String> {
-            serde_json::to_string_pretty(self)
-        }
-
-        /// 将数据保存到指定的路径（通过 PathContainer 获取 like.json 的完整路径）
-        ///
-        /// # Errors
-        /// 此函数返回的错误已经包含了充分的上下文信息，无需再包裹额外的 context。
-        pub async fn save_to(&self, path: &PathContainer) -> Result<()> {
-            let json_path = path.like_json();
-
-            // 纯内存操作，不太可能失败，内部已包含上下文，直接 ? 即可
-            let json_str = self.to_json_string_pretty()?;
-
-            // I/O 操作，属于运行期可能失败的常态，必须带上具体路径
-            atomic_write(json_path, json_str)
-                .await
-                .with_context(|| format!("写入文件 {} 失败", json_path.display()))?;
-            Ok(())
-        }
-
-        /// 获取 CID 列表的可变引用，用于修改数据
-        pub fn cids_mut(&mut self) -> &mut Vec<Cid> {
-            &mut self.0
-        }
-
-        /// 获取 CID 列表的不可变引用
-        pub fn cids(&self) -> &Vec<Cid> {
-            &self.0
-        }
-    }
-
-    /// 从 PathContainer 尝试构造 LikeJson（读取文件并反序列化）
-    impl TryFrom<&PathContainer> for LikeJson {
-        type Error = anyhow::Error;
-
-        /// # Errors
-        /// 此函数返回的错误已经包含了充分的上下文信息，无需再包裹额外的 context。
-        fn try_from(path: &PathContainer) -> Result<Self> {
-            let json_path = path.like_json();
-            let content = fs::read_to_string(json_path)
-                .with_context(|| format!("{}读取失败", json_path.display()))?;
-
-            match content.is_empty() {
-                true => Ok(LikeJson::default()), // 空文件返回默认空列表
-                false => serde_json::from_str(&content)
-                    .with_context(|| format!("{}反序列化失败", json_path.display())),
-            }
-        }
-    }
 }
 
 #[test]
@@ -320,7 +259,7 @@ fn read_and_parser() -> anyhow::Result<()> {
     use crate::path_container::PathContainer;
 
     let root = tempfile::tempdir()?;
-    let path = PathContainer::from_root_and_init(root.path())?;
+    let path = PathContainer::from_root(root.path());
 
     let data = DataJson::try_from(&path)?;
 

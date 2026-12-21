@@ -1,7 +1,6 @@
 mod common;
 use common::*;
 use siren_player::{
-    db::Repository,
     error::CatalogError,
     library::{LibraryCommand, LibraryEvent, LibraryHandle, catalog::MonsterSirenCatalogReader},
     model::*,
@@ -9,7 +8,7 @@ use siren_player::{
 use std::{fs, sync::atomic::AtomicBool, time::Duration};
 
 fn read(root: &std::path::Path) -> Result<Option<LibrarySnapshot>, CatalogError> {
-    MonsterSirenCatalogReader::read(root, &LibrarySnapshot::default(), &AtomicBool::new(false))
+    MonsterSirenCatalogReader::read(root, &AtomicBool::new(false))
 }
 #[test]
 fn canonical_metadata_album_order_and_lyrics_are_authoritative() {
@@ -19,24 +18,6 @@ fn canonical_metadata_album_order_and_lyrics_are_authoritative() {
     assert_eq!(snapshot.tracks["A"].artists, vec!["权威歌手", "Second"]);
     assert_eq!(snapshot.albums["album"].songs, vec!["C", "A", "B"]);
     assert!(snapshot.tracks["A"].lyric_path.as_ref().unwrap().is_file());
-    assert!(snapshot.tracks["A"].duration.is_some());
-}
-#[test]
-fn embedded_tags_cannot_override_canonical_metadata() {
-    use lofty::{
-        prelude::{Accessor, TagExt},
-        tag::{Tag, TagType},
-    };
-    let temp = fixture();
-    let path = temp.path().join("Monster Siren/source/A.wav");
-    let mut tag = Tag::new(TagType::RiffInfo);
-    tag.set_title("Wrong embedded title".into());
-    tag.set_artist("Wrong artist".into());
-    tag.save_to_path(&path, lofty::config::WriteOptions::default())
-        .unwrap();
-    let snapshot = read(temp.path()).unwrap().unwrap();
-    assert_eq!(snapshot.tracks["A"].title, "Catalog A");
-    assert_eq!(snapshot.tracks["A"].artists[0], "权威歌手");
 }
 #[test]
 fn missing_source_stays_visible_and_status_flags_do_not_gate_audio() {
@@ -48,27 +29,6 @@ fn missing_source_stays_visible_and_status_flags_do_not_gate_audio() {
     assert_eq!(snapshot.tracks.len(), 3);
 }
 #[test]
-fn unchanged_fingerprint_reuses_duration_probe() {
-    let temp = fixture();
-    let mut previous = read(temp.path()).unwrap().unwrap();
-    previous.tracks.get_mut("A").unwrap().duration = Some(Duration::from_secs(987));
-    let snapshot = MonsterSirenCatalogReader::read(temp.path(), &previous, &AtomicBool::new(false))
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        snapshot.tracks["A"].duration,
-        Some(Duration::from_secs(987))
-    );
-    fs::write(temp.path().join("Monster Siren/source/A.wav"), b"changed").unwrap();
-    let snapshot = MonsterSirenCatalogReader::read(temp.path(), &previous, &AtomicBool::new(false))
-        .unwrap()
-        .unwrap();
-    assert_ne!(
-        snapshot.tracks["A"].duration,
-        Some(Duration::from_secs(987))
-    );
-}
-#[test]
 fn missing_zero_byte_and_valid_empty_are_empty() {
     let temp = fixture();
     let path = temp.path().join("Monster Siren/data.json");
@@ -77,7 +37,7 @@ fn missing_zero_byte_and_valid_empty_are_empty() {
         assert!(read(temp.path()).unwrap().is_none());
     }
     fs::remove_file(path).unwrap();
-    assert!(matches!(read(temp.path()), Err(CatalogError::Invalid(_))));
+    assert!(read(temp.path()).unwrap().is_none());
 }
 #[test]
 fn malformed_nonempty_including_whitespace_is_an_error() {
@@ -93,39 +53,58 @@ fn missing_root_is_offline_and_cancel_is_respected() {
     assert!(matches!(read(temp.path()), Err(CatalogError::Offline(_))));
     let temp = fixture();
     assert!(matches!(
-        MonsterSirenCatalogReader::read(
-            temp.path(),
-            &LibrarySnapshot::default(),
-            &AtomicBool::new(true)
-        ),
+        MonsterSirenCatalogReader::read(temp.path(), &AtomicBool::new(true)),
         Err(CatalogError::Cancelled)
     ));
 }
 #[test]
-fn worker_offline_uses_cache_but_malformed_catalog_reports_error() {
+fn library_worker_handles_valid_missing_malformed_and_empty_catalog() {
     let temp = fixture();
-    let database = temp.path().join("state.sqlite3");
-    let root = temp.path().join("unavailable");
-    let mut db = Repository::open(&database).unwrap();
-    db.save_cache(&root, &library()).unwrap();
-    let mut worker = LibraryHandle::spawn(database).unwrap();
-    worker
-        .commands
-        .send(LibraryCommand::Refresh { root: root.clone() })
-        .unwrap();
-    assert!(
-        matches!(worker.events.recv_timeout(Duration::from_secs(5)).unwrap(),LibraryEvent::Snapshot {snapshot,..} if snapshot.mode==LibraryMode::CachedOffline && snapshot.tracks.values().all(|t|!t.available))
-    );
-    fs::create_dir_all(root.join("Monster Siren")).unwrap();
-    fs::write(root.join("Monster Siren/data.json"), b"malformed").unwrap();
-    worker
-        .commands
-        .send(LibraryCommand::Refresh { root })
-        .unwrap();
+    let data_path = temp.path().join("Monster Siren/data.json");
+    let original_data = fs::read(&data_path).unwrap();
+
+    let mut worker = LibraryHandle::spawn().unwrap();
+
+    let refresh = |root: &std::path::Path| {
+        worker
+            .commands
+            .send(LibraryCommand::Refresh {
+                root: root.to_path_buf(),
+            })
+            .unwrap();
+
+        worker.events.recv_timeout(Duration::from_secs(5)).unwrap()
+    };
+
+    // 正常加载
     assert!(matches!(
-        worker.events.recv_timeout(Duration::from_secs(5)).unwrap(),
+        refresh(temp.path()),
+        LibraryEvent::Snapshot(snapshot)
+            if snapshot.tracks.len() == 3
+    ));
+
+    // 曲库目录不存在
+    assert!(matches!(
+        refresh(&temp.path().join("unavailable")),
         LibraryEvent::Error(_)
     ));
+
+    // data.json 损坏
+    fs::write(&data_path, "malformed").unwrap();
+    assert!(matches!(refresh(temp.path()), LibraryEvent::Error(_)));
+
+    // 空曲库
+    fs::write(&data_path, "").unwrap();
+    assert!(matches!(refresh(temp.path()), LibraryEvent::Empty));
+
+    // 恢复正常数据，验证出现错误后工作线程仍然能够运行
+    fs::write(&data_path, original_data).unwrap();
+    assert!(matches!(
+        refresh(temp.path()),
+        LibraryEvent::Snapshot(snapshot)
+            if snapshot.tracks.len() == 3
+    ));
+
     worker.shutdown();
 }
 #[test]

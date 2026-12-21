@@ -83,7 +83,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
                     Span::styled("No", no_style),
                 ]));
                 lines.push(Line::raw(""));
-                lines.push(Line::raw("y / n · h / l: choose · Enter: confirm · Esc: No"));
+                lines.push(Line::raw(
+                    "y / n · h / l: choose · Enter: confirm · Esc: No",
+                ));
                 ("Confirm", Text::from(lines), THEME.warning, 0)
                 // (
                 //     "Confirm",
@@ -198,7 +200,10 @@ fn draw_playlist_picker(frame: &mut Frame, app: &App, selected: usize) {
     }
     if app.playlists.is_empty() && visible > 0 {
         frame.render_widget(
-            Paragraph::new(ScrollingText::truncate("No playlists", inner.width as usize))
+            Paragraph::new(ScrollingText::truncate(
+                "No playlists",
+                inner.width as usize,
+            ))
             .style(Style::default().fg(THEME.secondary)),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );

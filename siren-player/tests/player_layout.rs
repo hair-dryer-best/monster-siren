@@ -42,10 +42,9 @@ fn assert_padding(rows: &[String], lyrics_start: usize) {
 #[test]
 fn player_has_the_exact_versioned_height_and_exactly_three_lyric_rows() {
     let mut app = common::app();
-    app.lyrics = Lyrics::parse(
-        "[00:00.00]PREVIOUS\n[00:01.00]CURRENT\n[00:02.00]NEXT\n[00:03.00]HIDDEN",
-    )
-    .unwrap();
+    app.lyrics =
+        Lyrics::parse("[00:00.00]PREVIOUS\n[00:01.00]CURRENT\n[00:02.00]NEXT\n[00:03.00]HIDDEN")
+            .unwrap();
     app.playback.position = Duration::from_secs(1);
     assert_eq!(LAYOUT.player_bar_height, EXPECTED_CONTENT_ROWS + 2);
     for (width, height) in [(LAYOUT.min_width, LAYOUT.min_height), (100, 28), (160, 48)] {

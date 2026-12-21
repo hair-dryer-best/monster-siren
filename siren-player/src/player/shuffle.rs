@@ -1,5 +1,5 @@
-use crate::model::Cid;
 use rand::{Rng, seq::SliceRandom};
+use siren_common::data_structure::Cid;
 
 #[derive(Debug, Default)]
 pub struct ShuffleState {

@@ -4,6 +4,7 @@ pub mod shuffle;
 use crate::model::*;
 use rand::{SeedableRng, rngs::StdRng};
 use shuffle::ShuffleState;
+use siren_common::data_structure::Cid;
 use std::{path::PathBuf, time::Duration};
 
 #[derive(Clone, Debug)]
@@ -143,11 +144,7 @@ impl PlaybackState {
             self.context = None;
         }
         self.position = Duration::ZERO;
-        self.duration = self
-            .current_cid
-            .as_ref()
-            .and_then(|c| library.tracks.get(c))
-            .and_then(|t| t.duration);
+        self.duration = None;
         self.status = if self.current_cid.is_some() {
             PlaybackStatus::Stopped
         } else {
@@ -197,7 +194,7 @@ impl PlaybackState {
         self.generation = self.generation.wrapping_add(1);
         self.status = PlaybackStatus::Loading;
         self.position = Duration::ZERO;
-        self.duration = library.tracks.get(&cid).and_then(|t| t.duration);
+        self.duration = None;
         if reset {
             self.reset_shuffle();
         }

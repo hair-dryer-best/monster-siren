@@ -28,16 +28,6 @@ pub enum PlayerError {
 }
 
 #[derive(Debug, Error)]
-pub enum DbError {
-    #[error("Database: {0}")]
-    Sql(#[from] rusqlite::Error),
-    #[error("Stored state is invalid: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("{0}")]
-    Validation(String),
-}
-
-#[derive(Debug, Error)]
 pub enum SettingsError {
     #[error("Configuration I/O: {0}")]
     Io(#[from] io::Error),

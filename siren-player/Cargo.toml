@@ -2,7 +2,6 @@
 name = "siren-player"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
 description = "A private, local-first Monster Siren TUI music player"
 publish = false
 
@@ -10,13 +9,12 @@ publish = false
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
 crossterm = "0.29"
 rodio = { version = "0.22", default-features = false, features = ["playback", "flac", "mp3", "mp4", "vorbis", "wav", "symphonia-alac", "tracing"] }
-lofty = "0.25"
-rusqlite = { version = "0.40", features = ["bundled"] }
+# rusqlite = { version = "0.40", features = ["bundled"] }
 nucleo = "0.5"
 lrc_rs = { version = "1", default-features = false, features = ["parser"] }
 crossbeam-channel = "0.5"
 rand = "0.9"
-directories = "6"
+# directories = "6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
@@ -31,12 +29,3 @@ siren-common = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
-
-[profile.release]
-lto = "fat"
-codegen-units = 1
-strip = "symbols"
-panic = "abort"
-
-[profile.release.package."*"]   # 依赖也一起享受同等优化
-opt-level = 3

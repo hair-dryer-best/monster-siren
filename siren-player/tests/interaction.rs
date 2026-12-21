@@ -4,7 +4,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 use siren_player::{
     app::{App, Effect, Focus, UiMode},
-    db::Repository,
     input::{Action, InputMode, InputResolver},
     library::LibraryEvent,
     lyrics::Lyrics,
@@ -34,8 +33,8 @@ fn render(app: &App, w: u16, h: u16) -> String {
         .map(|c| c.symbol())
         .collect::<String>()
 }
-fn enter(app: &mut App, db: &mut Repository) {
-    let effects = app.handle_action(Action::Enter, db);
+fn enter(app: &mut App) {
+    let effects = app.handle_action(Action::Enter);
     for effect in effects {
         if let Effect::Player(PlayerCommand::Load { generation, .. }) = effect {
             app.on_player(PlayerEvent::Loaded {
@@ -61,23 +60,25 @@ fn search_is_fuzzy_multifield_unicode_case_insensitive_and_no_accent_folding() {
 }
 #[test]
 fn search_enter_keeps_unfiltered_playlist_context() {
-    let mut db = Repository::memory().unwrap();
-    let id = db.create_playlist("Test").unwrap();
-    for cid in ["A", "B", "C", "D"] {
-        db.add_track(id, cid).unwrap();
-    }
+    let id = 1u64;
     let mut app = app();
-    app.playlists = db.playlists().unwrap();
+
+    app.playlists = vec![Playlist {
+        id,
+        name: "Test".into(),
+        tracks: vec!["A".into(), "B".into(), "C".into(), "D".into()],
+    }]
+    .into();
     app.browser = BrowserMode::Tracks(PlaybackSource::Playlist(id));
     app.focus = Focus::Browser;
     app.rebuild_view();
-    app.handle_action(Action::Search, &mut db);
+    app.handle_action(Action::Search);
     for c in "夜航".chars() {
-        app.handle_action(Action::Insert(c), &mut db);
+        app.handle_action(Action::Insert(c));
     }
     assert_eq!(app.visible, vec!["B", "D"]);
-    app.handle_action(Action::MoveDown, &mut db);
-    enter(&mut app, &mut db);
+    app.handle_action(Action::MoveDown);
+    enter(&mut app);
     assert_eq!(app.playback.current_cid.as_deref(), Some("D"));
     assert_eq!(
         app.playback.context.as_ref().unwrap().track_cids,
@@ -90,26 +91,28 @@ fn search_enter_keeps_unfiltered_playlist_context() {
 }
 #[test]
 fn playlist_reorder_remove_and_favorite_changes_do_not_mutate_playback_snapshot() {
-    let mut db = Repository::memory().unwrap();
-    let id = db.create_playlist("Test").unwrap();
-    for cid in ["A", "B", "C"] {
-        db.add_track(id, cid).unwrap();
-    }
+    let id = 1u64;
     let mut app = app();
-    app.playlists = db.playlists().unwrap();
+
+    app.playlists = vec![Playlist {
+        id,
+        name: "Test".into(),
+        tracks: vec!["A".into(), "B".into(), "C".into()],
+    }]
+    .into();
     app.browser = BrowserMode::Tracks(PlaybackSource::Playlist(id));
     app.focus = Focus::Browser;
     app.rebuild_view();
-    enter(&mut app, &mut db);
-    app.handle_action(Action::MovePlaylistTrackDown, &mut db);
-    app.handle_action(Action::ToggleFavorite, &mut db);
-    app.handle_action(Action::RemoveFromPlaylist, &mut db);
+    enter(&mut app);
+    app.handle_action(Action::MovePlaylistTrackDown);
+    app.handle_action(Action::ToggleFavorite);
+    app.handle_action(Action::RemoveFromPlaylist);
     assert_eq!(
         app.playback.context.as_ref().unwrap().track_cids,
         vec!["A", "B", "C"]
     );
     assert_eq!(app.visible, vec!["B", "C"]);
-    enter(&mut app, &mut db);
+    enter(&mut app);
     assert_eq!(
         app.playback.context.as_ref().unwrap().track_cids,
         vec!["B", "C"]
@@ -118,14 +121,14 @@ fn playlist_reorder_remove_and_favorite_changes_do_not_mutate_playback_snapshot(
 #[test]
 fn albums_keep_canonical_order_and_escape_returns_to_list() {
     let mut app = app();
-    let mut db = Repository::memory().unwrap();
+
     assert_eq!(app.focus, Focus::Sources);
-    app.handle_action(Action::MoveDown, &mut db);
+    app.handle_action(Action::MoveDown);
     assert!(matches!(app.browser, BrowserMode::Albums));
-    app.handle_action(Action::FocusRight, &mut db);
-    app.handle_action(Action::Enter, &mut db);
+    app.handle_action(Action::FocusRight);
+    app.handle_action(Action::Enter);
     assert_eq!(app.visible, vec!["C", "A", "B", "D"]);
-    app.handle_action(Action::Cancel, &mut db);
+    app.handle_action(Action::Cancel);
     assert!(matches!(app.browser, BrowserMode::Albums));
 }
 #[test]
@@ -139,42 +142,52 @@ fn malformed_catalog_does_not_offer_fallback_or_autoplay() {
 #[test]
 fn playlist_create_rename_delete_and_picker_are_wired() {
     let mut app = app();
-    let mut db = Repository::memory().unwrap();
-    app.handle_action(Action::CreatePlaylist, &mut db);
+
+    app.handle_action(Action::CreatePlaylist);
     for c in "Evening".chars() {
-        app.handle_action(Action::Insert(c), &mut db);
+        app.handle_action(Action::Insert(c));
     }
-    app.handle_action(Action::Enter, &mut db);
+    app.handle_action(Action::Enter);
     assert_eq!(app.playlists[0].name, "Evening");
     app.source_selected = 3;
-    app.handle_action(Action::RenamePlaylist, &mut db);
-    app.handle_action(Action::ClearInput, &mut db);
-    app.handle_action(Action::Insert('夜'), &mut db);
-    app.handle_action(Action::Enter, &mut db);
+    app.handle_action(Action::RenamePlaylist);
+    app.handle_action(Action::ClearInput);
+    app.handle_action(Action::Insert('夜'));
+    app.handle_action(Action::Enter);
     assert_eq!(app.playlists[0].name, "夜");
     app.focus = Focus::Browser;
-    app.handle_action(Action::AddToPlaylist, &mut db);
+    app.handle_action(Action::AddToPlaylist);
     assert!(matches!(app.mode, UiMode::PlaylistPicker { .. }));
-    app.handle_action(Action::Enter, &mut db);
+    app.handle_action(Action::Enter);
     assert_eq!(app.playlists[0].tracks, vec!["A"]);
     app.focus = Focus::Sources;
-    app.handle_action(Action::DeletePlaylist, &mut db);
+    app.handle_action(Action::DeletePlaylist);
     assert!(matches!(app.mode, UiMode::Confirm { .. }));
-    app.handle_action(Action::ConfirmYes, &mut db);
+    app.handle_action(Action::ConfirmYes);
     assert!(app.playlists.is_empty());
 }
 #[test]
 fn validation_error_keeps_text_input_until_explicit_retry() {
     let mut app = app();
-    let mut db = Repository::memory().unwrap();
-    app.handle_action(Action::CreatePlaylist, &mut db);
-    app.handle_action(Action::Enter, &mut db);
+    assert!(app.playlists.create_playlist("Test"));
+
+    app.handle_action(Action::CreatePlaylist);
+    for c in "Test".chars() {
+        app.handle_action(Action::Insert(c));
+    }
+    app.handle_action(Action::Enter);
+
     assert!(app.error.is_some());
-    app.handle_action(Action::Enter, &mut db);
+
+    // 关闭错误提示后，依然处于文本输入模式
+    app.handle_action(Action::Enter);
     assert!(matches!(app.mode, UiMode::TextInput { .. }));
-    app.handle_action(Action::Insert('q'), &mut db);
-    app.handle_action(Action::Enter, &mut db);
-    assert_eq!(app.playlists[0].name, "q");
+
+    app.handle_action(Action::ClearInput);
+    app.handle_action(Action::Insert('q'));
+    app.handle_action(Action::Enter);
+
+    assert_eq!(app.playlists[1].name, "q");
     assert!(!app.quit);
 }
 #[test]
@@ -357,15 +370,15 @@ fn ui_search_help_error_picker_and_long_metadata_render_without_control_bytes() 
     app.library.tracks.get_mut("A").unwrap().title = "中文👩‍💻e\u{301}".repeat(100) + "\u{1b}[2J";
     app.rebuild_view();
     app.focus = Focus::Browser;
-    let mut db = Repository::memory().unwrap();
-    app.handle_action(Action::Search, &mut db);
+
+    app.handle_action(Action::Search);
     assert!(render(&app, 100, 24).contains("/"));
-    app.handle_action(Action::Cancel, &mut db);
-    app.handle_action(Action::Help, &mut db);
+    app.handle_action(Action::Cancel);
+    app.handle_action(Action::Help);
     let help = render(&app, 100, 40);
     assert!(help.contains("Ctrl+C"));
     assert!(help.contains("Seek -5 seconds"));
-    app.handle_action(Action::Cancel, &mut db);
+    app.handle_action(Action::Cancel);
     app.show_error("Bad \u{1b}[2Jfile".into());
     let error = render(&app, 72, 16);
     assert!(error.contains("Error"));
@@ -375,16 +388,29 @@ fn ui_search_help_error_picker_and_long_metadata_render_without_control_bytes() 
 fn settings_missing_creates_sample_and_malformed_never_overwrites() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("config.toml");
-    assert!(Settings::load(&path).unwrap().library_root.is_none());
+
+    // 配置文件不存在时创建示例，并返回错误
+    assert!(Settings::load_from(&path).is_err());
+    assert!(path.is_file());
+
+    // 尚未填写 library_root
+    assert!(Settings::load_from(&path).is_err());
+
+    // 配置文件损坏时不覆盖原文件
     let malformed = "library_root=[broken";
     std::fs::write(&path, malformed).unwrap();
-    assert!(Settings::load(&path).is_err());
+
+    assert!(Settings::load_from(&path).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
+
+    // 不允许未知字段
     std::fs::write(&path, "library_rooot = 'typo'").unwrap();
-    assert!(Settings::load(&path).is_err());
+    assert!(Settings::load_from(&path).is_err());
+
+    // 正常读取配置
     std::fs::write(&path, "library_root = 'D:/Music'").unwrap();
     assert_eq!(
-        Settings::load(&path).unwrap().library_root.unwrap(),
+        Settings::load_from(&path).unwrap().library_root,
         std::path::PathBuf::from("D:/Music")
     );
 }

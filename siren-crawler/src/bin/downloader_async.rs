@@ -119,7 +119,9 @@ fn parse_content_range(headers: &HeaderMap) -> Result<ContentRange> {
         .strip_prefix("bytes ")
         .context("Content-Range 不以 bytes 开头")?;
     let (range, total) = value.split_once('/').context("Content-Range 缺少总长度")?;
-    let (start, end) = range.split_once('-').context("Content-Range 缺少起止位置")?;
+    let (start, end) = range
+        .split_once('-')
+        .context("Content-Range 缺少起止位置")?;
 
     let parsed = ContentRange {
         start: start.parse().context("Content-Range 起始位置无效")?,
@@ -546,7 +548,7 @@ async fn download_song(
 
     // 下载歌曲源文件
     if sources_md5.is_none() {
-        let source_path = build_file_path(cid, &api_response.source_url, path.source());
+        let source_path = build_file_path(cid, &api_response.source_url, &path.source);
         match download_file(&api_response.source_url, &source_path).await {
             Ok(md5) => sources_md5 = Some(md5),
             Err(e) => {
@@ -560,7 +562,7 @@ async fn download_song(
     if lyric_md5.is_none()
         && let Some(url) = api_response.lyric_url.as_deref()
     {
-        let lyric_path = build_file_path(cid, url, path.lyric());
+        let lyric_path = build_file_path(cid, url, &path.lyric);
         match download_file(url, &lyric_path).await {
             Ok(md5) => lyric_md5 = Some(md5),
             Err(e) => {
@@ -644,7 +646,7 @@ async fn download_album(
 
     // 下载正方形封面
     if cover_md5.is_none() {
-        let cover_path = build_file_path(cid, &album_detail.cover_url, path.cover());
+        let cover_path = build_file_path(cid, &album_detail.cover_url, &path.cover);
         cover_md5 = match download_file(&album_detail.cover_url, &cover_path).await {
             Ok(md5) => Some(md5),
             Err(e) => {
@@ -657,7 +659,7 @@ async fn download_album(
 
     // 下载长方形封面（cover_de）
     if cover_de_md5.is_none() {
-        let cover_de_path = build_file_path(cid, &album_detail.cover_de_url, path.cover_de());
+        let cover_de_path = build_file_path(cid, &album_detail.cover_de_url, &path.cover_de);
         cover_de_md5 = match download_file(&album_detail.cover_de_url, &cover_de_path).await {
             Ok(md5) => Some(md5),
             Err(e) => {
@@ -716,7 +718,7 @@ async fn download(root: &str) -> Result<()> {
     log::info!("根目录: {root}");
 
     // 初始化路径容器（创建必要目录）
-    let path = PathContainer::from_root_and_init(root)?;
+    let path = PathContainer::from_root(root);
 
     // 初始化数据存储（读取/创建data.json）
     let data = Mutex::new(DataJson::try_from(&path)?);

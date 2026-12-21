@@ -1,15 +1,16 @@
 #![forbid(unsafe_code)]
-use anyhow::{Context, Result};
+use anyhow::Result;
 use crossterm::event::{self, Event};
 use ratatui::{Terminal, backend::CrosstermBackend};
+use siren_common::path_container::PathContainer;
 use siren_player::{
     app::{App, Effect},
     config::{INPUT_POLL, TICK},
-    db::Repository,
     input::InputResolver,
     library::LibraryHandle,
+    persistence::SavedState,
     player::engine::PlayerHandle,
-    settings::{AppPaths, Settings},
+    settings::Settings,
     terminal::TerminalGuard,
     ui,
 };
@@ -33,9 +34,14 @@ fn dispatch(effects: Vec<Effect>, app: &mut App, player: &PlayerHandle, library:
     }
 }
 fn run() -> Result<()> {
-    let paths = AppPaths::discover()?;
-    paths.prepare()?;
-    let appender = tracing_appender::rolling::daily(&paths.logs, "siren-player.log");
+    let settings = Settings::load()?;
+    let path = PathContainer::from_root(&settings.library_root);
+    anyhow::ensure!(
+        path.monster_siren.is_dir(),
+        "音乐库目录 {:?} 不存在",
+        path.monster_siren
+    );
+    let appender = tracing_appender::rolling::daily(&path.log, "siren-player.log");
     let (writer, _log_guard) = tracing_appender::non_blocking(appender);
     tracing_subscriber::fmt()
         .with_ansi(false)
@@ -43,33 +49,13 @@ fn run() -> Result<()> {
         .with_writer(writer)
         .try_init()
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    tracing::info!(database=%paths.database.display(), "Starting siren-player");
     TerminalGuard::install_panic_hook();
-    let (settings, config_error) = match Settings::load(&paths.config) {
-        Ok(s) => (s, None),
-        Err(e) => (Settings::default(), Some(e.to_string())),
-    };
-    let mut repository = Repository::open(&paths.database).with_context(|| {
-        format!(
-            "Cannot open state database {}. The existing file was preserved.",
-            paths.database.display()
-        )
-    })?;
-    let mut app = App::new(
-        repository.load_state()?,
-        repository.favorites()?,
-        repository.playlists()?,
-        settings.library_root,
-    );
-    if let Some(error) = config_error {
-        app.show_error(format!("{error}\n{}", paths.config.display()));
-    }
-    if app.root.is_none() {
-        app.notice = format!(
-            "Setup: set library_root in {} and restart",
-            paths.config.display()
-        );
-    }
+    let SavedState {
+        favorites,
+        playlists,
+        runtime,
+    } = SavedState::try_from(&path)?;
+    let mut app = App::new(runtime, favorites, playlists, settings.library_root);
     let _terminal_guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     terminal.clear()?;
@@ -78,7 +64,7 @@ fn run() -> Result<()> {
         ui::draw(frame, &app);
     })?;
     let mut player = PlayerHandle::spawn()?;
-    let mut library = LibraryHandle::spawn(paths.database.clone())?;
+    let mut library = LibraryHandle::spawn()?;
     let effects = app.refresh();
     dispatch(effects, &mut app, &player, &library);
     let mut input = InputResolver::default();
@@ -101,7 +87,7 @@ fn run() -> Result<()> {
                 match event::read()? {
                     Event::Key(key) => {
                         if let Some(action) = input.resolve(key, app.input_mode(), app.now) {
-                            let effects = app.handle_action(action, &mut repository);
+                            let effects = app.handle_action(action);
                             dispatch(effects, &mut app, &player, &library);
                             dirty = true;
                         }
@@ -122,18 +108,23 @@ fn run() -> Result<()> {
         Ok(())
     })();
     tracing::info!("Saving runtime state and shutting down workers");
-    let saved = repository.save_state(&app.runtime_state());
-    match &saved {
-        Ok(()) => tracing::info!("Runtime state committed"),
-        Err(error) => tracing::error!(%error, "Runtime state save failed"),
-    }
     player.shutdown();
     library.shutdown();
-    let checkpoint = repository.checkpoint();
+    let runtime = app.runtime_state();
+
+    let saved = SavedState {
+        favorites: app.favorites,
+        playlists: app.playlists,
+        runtime,
+    }
+    .save_to(&path);
+
+    if let Err(e) = &saved {
+        tracing::error!("保存播放器状态失败: {e:#}");
+    }
+
     result?;
-    saved.context("Could not save runtime state; existing database preserved")?;
-    checkpoint.context("Could not checkpoint state; existing database and WAL preserved")?;
-    Ok(())
+    saved
 }
 fn main() {
     if let Err(error) = run() {

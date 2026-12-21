@@ -19,19 +19,31 @@ fn initial_pause_happens_once_and_the_first_step_keeps_the_existing_speed() {
     ] {
         assert_eq!(ScrollingText::render("ABCDEFG", 5, elapsed, true), "ABCDE");
     }
-    assert_eq!(ScrollingText::render("ABCDEFG", 5, at_step(1), true), "BCDEF");
-    assert_eq!(ScrollingText::render("ABCDEFG", 5, at_step(10), true), "ABCDE");
+    assert_eq!(
+        ScrollingText::render("ABCDEFG", 5, at_step(1), true),
+        "BCDEF"
+    );
+    assert_eq!(
+        ScrollingText::render("ABCDEFG", 5, at_step(10), true),
+        "ABCDE"
+    );
     // No new 800 ms pause at the beginning of the second or third revolution.
-    assert_eq!(ScrollingText::render("ABCDEFG", 5, at_step(11), true), "BCDEF");
-    assert_eq!(ScrollingText::render("ABCDEFG", 5, at_step(21), true), "BCDEF");
+    assert_eq!(
+        ScrollingText::render("ABCDEFG", 5, at_step(11), true),
+        "BCDEF"
+    );
+    assert_eq!(
+        ScrollingText::render("ABCDEFG", 5, at_step(21), true),
+        "BCDEF"
+    );
 }
 
 #[test]
 fn tail_and_head_share_the_viewport_with_exactly_three_spaces_between_them() {
     assert_eq!(SCROLL.gap_spaces, 3);
     let frames = [
-        "ABCDE", "BCDEF", "CDEFG", "DEFG ", "EFG  ",
-        "FG   ", "G   A", "   AB", "  ABC", " ABCD", "ABCDE",
+        "ABCDE", "BCDEF", "CDEFG", "DEFG ", "EFG  ", "FG   ", "G   A", "   AB", "  ABC", " ABCD",
+        "ABCDE",
     ];
     for (step, expected) in frames.into_iter().enumerate() {
         assert_eq!(
@@ -114,7 +126,10 @@ fn terminal_sanitization_is_applied_before_measuring_and_repeating_text() {
     for width in 0..30 {
         for step in 0..100 {
             let output = ScrollingText::render(dirty, width, at_step(step), true);
-            assert_eq!(output, ScrollingText::render(&clean, width, at_step(step), true));
+            assert_eq!(
+                output,
+                ScrollingText::render(&clean, width, at_step(step), true)
+            );
             assert!(!output.chars().any(char::is_control));
             assert!(!output.contains('\u{202e}'));
         }

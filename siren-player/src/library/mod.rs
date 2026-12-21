@@ -1,7 +1,6 @@
 pub mod catalog;
-pub mod metadata;
 
-use crate::{db::Repository, error::CatalogError, lyrics::Lyrics, model::*};
+use crate::{error::CatalogError, lyrics::Lyrics, model::*};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::{
     path::PathBuf,
@@ -23,16 +22,10 @@ pub enum LibraryCommand {
     Shutdown,
 }
 pub enum LibraryEvent {
-    Snapshot {
-        snapshot: LibrarySnapshot,
-        warnings: Vec<String>,
-    },
+    Snapshot(LibrarySnapshot),
     Empty,
     Error(String),
-    Lyrics {
-        lyrics: Lyrics,
-        generation: u64,
-    },
+    Lyrics { lyrics: Lyrics, generation: u64 },
 }
 pub struct LibraryHandle {
     pub commands: Sender<LibraryCommand>,
@@ -42,7 +35,7 @@ pub struct LibraryHandle {
 }
 
 impl LibraryHandle {
-    pub fn spawn(database: PathBuf) -> std::io::Result<Self> {
+    pub fn spawn() -> std::io::Result<Self> {
         let (commands, rx) = unbounded();
         let (tx, events) = unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -50,15 +43,6 @@ impl LibraryHandle {
         let thread = thread::Builder::new()
             .name("siren-library".into())
             .spawn(move || {
-                let mut repository = match Repository::open(&database) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = tx.send(LibraryEvent::Error(e.to_string()));
-                        return;
-                    }
-                };
-                let mut previous = LibrarySnapshot::default();
-                let mut previous_root = None;
                 while let Ok(command) = rx.recv() {
                     if flag.load(Ordering::Relaxed) {
                         break;
@@ -78,49 +62,15 @@ impl LibraryHandle {
                             let _ = tx.send(LibraryEvent::Lyrics { lyrics, generation });
                         }
                         LibraryCommand::Refresh { root } => {
-                            if previous_root.as_ref() != Some(&root) {
-                                previous = match repository.load_cache(&root) {
-                                    Ok(cache) => cache.unwrap_or_default(),
-                                    Err(e) => {
-                                        let _ = tx.send(LibraryEvent::Error(e.to_string()));
-                                        LibrarySnapshot::default()
-                                    }
-                                };
-                                previous_root = Some(root.clone());
-                            }
-                            let result =
-                                catalog::MonsterSirenCatalogReader::read(&root, &previous, &flag);
-                            match result {
+                            match catalog::MonsterSirenCatalogReader::read(&root, &flag) {
                                 Ok(Some(snapshot)) => {
-                                    if flag.load(Ordering::Relaxed) {
-                                        break;
-                                    }
-                                    let mut warnings = vec![];
-                                    if let Err(e) = repository.save_cache(&root, &snapshot) {
-                                        warnings
-                                            .push(format!("Cache persistence unavailable: {e}"));
-                                    }
-                                    for warning in &warnings {
-                                        tracing::warn!(%warning);
-                                    }
-                                    previous = snapshot.clone();
-                                    let _ = tx.send(LibraryEvent::Snapshot { snapshot, warnings });
+                                    let _ = tx.send(LibraryEvent::Snapshot(snapshot));
                                 }
                                 Ok(None) => {
                                     let _ = tx.send(LibraryEvent::Empty);
                                 }
-                                Err(CatalogError::Offline(_)) => {
-                                    let snapshot = previous.clone().offline();
-                                    let _ = tx.send(LibraryEvent::Snapshot {
-                                        snapshot,
-                                        warnings: vec![format!(
-                                            "Library offline — showing cached metadata: {root:?}"
-                                        )],
-                                    });
-                                }
                                 Err(CatalogError::Cancelled) => break,
                                 Err(e) => {
-                                    tracing::error!(error=%e,"Library refresh failed");
                                     let _ = tx.send(LibraryEvent::Error(e.to_string()));
                                 }
                             }

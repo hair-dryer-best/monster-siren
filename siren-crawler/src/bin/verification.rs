@@ -22,7 +22,7 @@ impl Song {
         let file_name = format!("{}.{}", cid, song_info.source_fmt);
         Self {
             cid: cid.clone(),
-            sources_path: path.source().join(file_name),
+            sources_path: path.source.join(file_name),
         }
     }
 }
@@ -64,7 +64,7 @@ fn main() -> Result<()> {
 
     let root = "C:\\";
     // let root = r"D:\多媒体文件\音乐\test";
-    let path = PathContainer::from_root_and_init(root)?;
+    let path = PathContainer::from_root(root);
     let data = DataJson::try_from(&path)?;
 
     log::info!("信息加载完成");
