@@ -1,272 +1,71 @@
-pub type Cid = String;
+pub mod local;
 
-/// 本地存储的数据的结构
-/// Info 和 Status 负责不同的事情。
-/// - Info 描述资源本身的信息：资源是否存在、文件格式是什么。
-/// - Status 记录资源的下载结果：是否曾经成功下载，以及对应的 MD5。
-///
-/// 以歌词为例，现在定义的是：
-/// SongStatus.lyric: Option<String>;
-///
-/// None 可能代表两种情况：
-/// 1. 这首歌本来就没有歌词。
-/// 2. 这首歌有歌词，但是还没下载成功。
-///
-/// 而通过 SongInfo.lyric_fmt: String，就能区分这些情况：
-///
-/// | 情况                 | SongInfo.lyric_fmt | SongStatus.lyric |
-/// |:-----------------|:-------------------|:-----------------|
-/// | 没有歌词         |     ""                 |     None             |
-/// | 有歌词，下载失败 | "lrc"              |     None             |
-/// | 有歌词，下载成功     | "lrc"              |     Some(md5)        |
-pub mod local {
-    use crate::atomic_write;
-    use crate::data_structure::Cid;
-    use crate::path_container::PathContainer;
-    use anyhow::{Context, Result};
-    use serde::{Deserialize, Serialize};
-    use std::collections::HashMap;
-    use std::convert::TryFrom;
-    use std::fs;
-    use std::io::ErrorKind;
+use anyhow::ensure;
+use serde_with::{DeserializeFromStr, SerializeDisplay};
+use std::fmt::{self, Display, Formatter};
+use std::str::FromStr;
 
-    /// # A SongInfo example
-    /// ```json
-    /// "125042": {
-    ///   "name": "Sanctuary Inside",
-    ///   "artists": [
-    ///     "塞壬唱片-MSR"
-    ///   ],
-    ///   "album_cid": "5194",
-    ///   "mv_fmt": "",
-    ///   "lyric_fmt": "lrc",
-    ///   "source_fmt": "wav",
-    ///   "mv_cover_fmt": ""
-    /// }
-    /// ```
-    ///
-    /// # 字段约定
-    /// lyric_fmt 为空代表没有歌词
-    ///
-    /// mv_fmt, mv_cover_fmt 无资源，一般为空
-    ///
-    /// # 字段提示
-    /// name, artists, album_cid, source_fmt 这些是每一首歌曲都有的
-    ///
-    /// lyric_fmt 有可能有
-    ///
-    /// mv_fmt, mv_cover_fmt 目前没有，保留
-    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-    pub struct SongInfo {
-        pub name: String,
-        pub artists: Vec<String>,
-        pub album_cid: String,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        pub mv_fmt: String,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        pub lyric_fmt: String,
-        pub source_fmt: String,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        pub mv_cover_fmt: String,
+#[derive(
+    PartialEq, Eq, PartialOrd, Debug, Clone, Copy, Ord, Hash, SerializeDisplay, DeserializeFromStr,
+)]
+pub struct SongCid(u32);
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SerializeDisplay, DeserializeFromStr,
+)]
+pub struct AlbumCid(u16);
+
+impl Display for SongCid {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{:06}", self.0)
     }
+}
 
-    /// # An AlbumInfo example
-    /// ```json
-    /// "4503": {
-    ///   "name": "促融共竞#1 OST",
-    ///   "songs": [
-    ///     "232248",
-    ///     "697606"
-    ///   ],
-    ///   "intro": "致力于在罗德岛全体成员，以及外部合作伙伴间建立融洽关系。",
-    ///   "belong": "arknights",
-    ///   "cover_fmt": "png",
-    ///   "cover_de_fmt": "png"
-    /// }
-    /// ```
-    ///
-    /// # 字段约定：
-    /// 无，这些字段一定会同时有值
-    ///
-    /// # 字段提示
-    /// name, songs, intro, belong, cover_fmt, cover_de_fmt 这些是每一个专辑都有的
-    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-    pub struct AlbumInfo {
-        pub name: String,
-        pub songs: Vec<Cid>,
-        pub intro: String,
-        pub belong: String,
-        pub cover_fmt: String,
-        pub cover_de_fmt: String,
+impl Display for AlbumCid {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{:04}", self.0)
     }
+}
 
-    /// # A SongStatus example
-    /// ```json
-    /// "514556": SongStatus {
-    ///   mv: None,
-    ///   lyric: None,
-    ///   source: Some("f52e86553ce88c28df18ccac51f66041"),
-    ///   mv_cover: None
-    /// }
-    /// ```
-    ///
-    /// # Option 状态定义
-    /// 要严格遵守的约定是：
-    /// - Status.xxx == None：文件未成功下载。
-    /// - Status.xxx == Some(md5)：文件曾成功下载并通过校验。
-    ///
-    /// # 字段提示
-    /// 对于某个歌曲来说
-    /// - mv：目前没有下载途径，但是保留备用
-    /// - lyric：部分歌曲有
-    /// - source：一定有
-    /// - mv_cover：目前没有下载途径，但是保留备用
-    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-    pub struct SongStatus {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub mv: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub lyric: Option<String>,
-        pub source: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub mv_cover: Option<String>,
+impl FromStr for SongCid {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        ensure!(
+            s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit()),
+            "SongCid必须为6位数字: {s}"
+        );
+        Ok(Self(s.parse::<u32>()?))
     }
+}
 
-    /// # An AlbumStatus example
-    /// ```json
-    /// "3899": AlbumStatus {
-    ///   cover: None,
-    ///   cover_de: None
-    /// }
-    /// ```
-    ///
-    ///
-    /// # Option 状态定义
-    /// 要严格遵守的约定是：
-    /// - Status.xxx == None：文件未成功下载。
-    /// - Status.xxx == Some(md5)：文件曾成功下载并通过校验。
-    ///
-    ///
-    /// # 字段提示
-    /// 对于每一个专辑，一定有相应的cover和cover_de
-    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-    pub struct AlbumStatus {
-        pub cover: Option<String>,
-        pub cover_de: Option<String>,
+impl FromStr for AlbumCid {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        ensure!(
+            s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()),
+            "AlbumCid必须为4位数字: {s}"
+        );
+        Ok(Self(s.parse::<u16>()?))
     }
-
-    /// 表示从 data.json 文件反序列化得到的完整数据结构。
-    ///
-    ///
-    /// # 数据布局
-    /// 这是一个包含四个元素的元组结构体：
-    /// - 元素 0: `HashMap<Cid, SongInfo>` - 歌曲基本信息
-    /// - 元素 1: `HashMap<Cid, AlbumInfo>` - 专辑基本信息
-    /// - 元素 2: `HashMap<Cid, SongStatus>` - 歌曲下载状态
-    /// - 元素 3: `HashMap<Cid, AlbumStatus>` - 专辑下载状态
-    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-    pub struct DataJson(
-        HashMap<Cid, SongInfo>,
-        HashMap<Cid, AlbumInfo>,
-        HashMap<Cid, SongStatus>,
-        HashMap<Cid, AlbumStatus>,
-    );
-
-    impl DataJson {
-        pub async fn save_to(&self, path: &PathContainer) -> Result<()> {
-            let json = serde_json::to_vec_pretty(self)?;
-
-            // 2. 将 json 字符串写入文件
-            atomic_write(&path.data_json, json).await?;
-
-            Ok(())
-        }
-
-        /// 用于在下载时判断是否完成
-        /// 如果要精确校验要用verification.rs
-        pub fn is_song_complete(&self, cid: &Cid) -> bool {
-            let info = self.song_info().get(cid);
-            let status = self.song_status().get(cid);
-            matches!(
-                (info, status),
-                (Some(info), Some(status)) if status.source.is_some() && (info.lyric_fmt.is_empty() || status.lyric.is_some())
-            )
-        }
-
-        /// 用于在下载时判断是否完成
-        /// 如果要精确校验要用verification.rs
-        pub fn is_album_complete(&self, cid: &Cid) -> bool {
-            let status = self.album_status().get(cid);
-            matches!(
-                status,
-                Some(status) if status.cover.is_some() && status.cover_de.is_some()
-            )
-        }
-
-        pub fn song_info(&self) -> &HashMap<Cid, SongInfo> {
-            &self.0
-        }
-        pub fn album_info(&self) -> &HashMap<Cid, AlbumInfo> {
-            &self.1
-        }
-        pub fn song_status(&self) -> &HashMap<Cid, SongStatus> {
-            &self.2
-        }
-        pub fn album_status(&self) -> &HashMap<Cid, AlbumStatus> {
-            &self.3
-        }
-        pub fn song_info_mut(&mut self) -> &mut HashMap<Cid, SongInfo> {
-            &mut self.0
-        }
-        pub fn album_info_mut(&mut self) -> &mut HashMap<Cid, AlbumInfo> {
-            &mut self.1
-        }
-        pub fn song_status_mut(&mut self) -> &mut HashMap<Cid, SongStatus> {
-            &mut self.2
-        }
-        pub fn album_status_mut(&mut self) -> &mut HashMap<Cid, AlbumStatus> {
-            &mut self.3
-        }
-    }
-
-    impl TryFrom<&PathContainer> for DataJson {
-        type Error = anyhow::Error;
-
-        /// data.json只用最开始读取一遍，它不读完其他活都没法干，所以不要async
-        fn try_from(path: &PathContainer) -> Result<Self> {
-            let json_path = &path.data_json;
-
-            // 1. 保存时atomic_write自动创建文件和父目录，这里无需创建。
-            // 2. 目前在无文件和空文件时都返回default没有问题，
-            //    调用处理论上只关心数据，不用分清有没有文件，
-            match fs::read_to_string(json_path) {
-                Ok(content) if content.is_empty() => Ok(Self::default()),
-                Ok(content) => serde_json::from_str(&content)
-                    .with_context(|| format!("{json_path:?}反序列化失败")),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
-                Err(e) => Err(e).with_context(|| format!("{json_path:?}读取失败")),
-            }
-        }
-    }
-
-    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-    pub struct LikeJson(pub Vec<Cid>);
 }
 
 #[test]
 fn read_and_parser() -> anyhow::Result<()> {
-    use crate::data_structure::local::DataJson;
+    use crate::data_structure::local::{DownloadStatusJson, InfoJson};
     use crate::path_container::PathContainer;
 
     let root = tempfile::tempdir()?;
     let path = PathContainer::from_root(root.path());
 
-    let data = DataJson::try_from(&path)?;
+    let info = InfoJson::try_from(&path)?;
+    let download_status = DownloadStatusJson::try_from(&path)?;
 
-    assert!(data.song_info().is_empty());
-    assert!(data.album_info().is_empty());
-    assert!(data.song_status().is_empty());
-    assert!(data.album_status().is_empty());
+    assert!(info.songs.is_empty());
+    assert!(info.albums.is_empty());
+    assert!(download_status.songs.is_empty());
+    assert!(download_status.albums.is_empty());
 
     Ok(())
 }
